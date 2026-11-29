@@ -7,15 +7,14 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
-import android.app.PendingIntent
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Path
@@ -49,6 +48,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -339,6 +339,7 @@ class NativeCore(
             val code = conn.responseCode
             val stream = if (code in 200..399) conn.inputStream else conn.errorStream
             val respBody = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            val finalUrl = conn.url?.toString() ?: urlStr
             val respHeaders = JSONObject()
             conn.headerFields?.forEach { (k, v) ->
                 if (k != null && v != null) respHeaders.put(k, v.joinToString(", "))
@@ -346,6 +347,7 @@ class NativeCore(
             JSONObject().apply {
                 put("ok", code in 200..299)
                 put("status", code)
+                put("finalUrl", finalUrl)
                 put("body", respBody)
                 put("headers", respHeaders)
                 put("error", "")
@@ -354,6 +356,7 @@ class NativeCore(
             JSONObject().apply {
                 put("ok", false)
                 put("status", 0)
+                put("finalUrl", urlStr)
                 put("body", "")
                 put("headers", JSONObject())
                 put("error", e.message ?: "HTTP failed")
@@ -769,12 +772,25 @@ class NativeCore(
 
     @JavascriptInterface
     fun getMapsDest(): String {
-        return PyAccessibilityService.lastMapsDest ?: ""
+        return PyAccessibilityService.lastMapsDest
     }
 
     @JavascriptInterface
     fun getMapsDebug(): String {
-        return PyAccessibilityService.lastNotifLog ?: ""
+        return PyAccessibilityService.lastNotifLog
+    }
+
+    @JavascriptInterface
+    fun getSharedDest(): String {
+        val mem = PyAccessibilityService.lastSharedDest
+        if (mem.isNotBlank()) return mem
+        return readFile("shared_intent.json")
+    }
+
+    @JavascriptInterface
+    fun clearSharedDest() {
+        PyAccessibilityService.lastSharedDest = ""
+        deleteFile("shared_intent.json")
     }
 
     @JavascriptInterface
@@ -880,13 +896,14 @@ class PyAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: PyAccessibilityService? = null
 
-        // Latest Google Maps navigation destination, captured from its own
-        // notification (title/text + the PendingIntent data/extras). JSON string.
         @Volatile
         var lastMapsDest: String = ""
 
         @Volatile
         var lastNotifLog: String = ""
+
+        @Volatile
+        var lastSharedDest: String = ""
 
         private val FLOAT_HTML = """
 <!DOCTYPE html>
@@ -947,6 +964,15 @@ class PyAccessibilityService : AccessibilityService() {
           return (...args) => callPythonFunction(String(prop), args);
         }
       })
+    };
+
+    window._onNativeSharedDest = (jsonStr) => {
+      if (activeNamespace && activeNamespace.has("on_shared_dest")) {
+        callPythonFunction("on_shared_dest", [jsonStr]).catch(console.error);
+      }
+      if (typeof window._onSharedDest === "function") {
+        window._onSharedDest(jsonStr);
+      }
     };
 
     function mountHtml(htmlStr) {
@@ -1044,6 +1070,17 @@ class PyAccessibilityService : AccessibilityService() {
         nativeCore = NativeCore(this, null)
     }
 
+    fun isFloatingActive(): Boolean = floatWebView != null && floatContainer != null
+
+    fun notifySharedDest(jsonStr: String) {
+        mainHandler.post {
+            floatWebView?.evaluateJavascript(
+                "window._onNativeSharedDest && window._onNativeSharedDest(${JSONObject.quote(jsonStr)});",
+                null
+            )
+        }
+    }
+
     private fun intentFrom(pi: PendingIntent?): Intent? {
         if (pi == null) return null
         for (field in arrayOf("mTarget", "mIntent")) {
@@ -1078,15 +1115,13 @@ class PyAccessibilityService : AccessibilityService() {
         val ev = event ?: return
         val pkg = ev.packageName?.toString() ?: ""
         if (ev.eventType != AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) return
-        // Do NOT filter on packageName here — it is frequently null for
-        // notification events. Store the notification and let Python decide.
         try {
-            // Notification events expose the Notification as parcelableData.
-            val notif: Notification? = ev.parcelableData as? Notification
-            if (notif == null) return
+            val notif: Notification? = ev.parcelableData as? Notification ?: return
 
             val o = JSONObject()
             o.put("pkg", pkg)
+            val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) notif.channelId ?: "" else ""
+            o.put("channel", channelId)
             o.put("title", notif.extras?.getString(Notification.EXTRA_TITLE) ?: "")
             o.put("text", notif.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: "")
             o.put("big", notif.extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() ?: "")
@@ -1118,14 +1153,17 @@ class PyAccessibilityService : AccessibilityService() {
             o.put("ts", System.currentTimeMillis())
             val snapshot = o.toString()
 
-            // Keep a short rolling log for diagnosis (packageName is often null).
             val previous = lastNotifLog
             lastNotifLog = (snapshot + "\n" + previous).take(6000)
 
             val text = (o.getString("title") + " " + o.getString("text") + " " + o.getString("big"))
-            val isMaps = pkg.contains("maps") || o.getString("pkg").contains("maps") ||
+            val isMaps = pkg.contains("maps") ||
+                o.getString("pkg").contains("maps") ||
+                channelId.contains("nav", ignoreCase = true) ||
                 text.contains("navigation", ignoreCase = true) ||
                 text.contains("google maps", ignoreCase = true) ||
+                text.contains("re-center", ignoreCase = true) ||
+                text.contains("exit navigation", ignoreCase = true) ||
                 snapshot.contains("maps.app.goo.gl", ignoreCase = true) ||
                 snapshot.contains("google.navigation", ignoreCase = true) ||
                 snapshot.contains("maps.google.com", ignoreCase = true)
@@ -1582,8 +1620,31 @@ class PyAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    private fun pickTargetRoot(): AccessibilityNodeInfo? {
+        try {
+            val winList = windows
+            if (!winList.isNullOrEmpty()) {
+                var fallback: AccessibilityNodeInfo? = null
+                for (w in winList) {
+                    if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                    val r = w.root ?: continue
+                    val pkg = r.packageName?.toString() ?: ""
+                    if (pkg != packageName) {
+                        if (pkg.contains("maps") || pkg.contains("indriv", ignoreCase = true) || w.isActive || w.isFocused) {
+                            return r
+                        }
+                        if (fallback == null) fallback = r
+                    }
+                }
+                if (fallback != null) return fallback
+            }
+        } catch (_: Exception) {
+        }
+        return rootInActiveWindow
+    }
+
     fun clickByText(query: String): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = pickTargetRoot() ?: return false
         val target = findNodeByText(root, query) ?: return false
         var current: AccessibilityNodeInfo? = target
         while (current != null) {
@@ -1598,7 +1659,7 @@ class PyAccessibilityService : AccessibilityService() {
     }
 
     fun inputText(text: String): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = pickTargetRoot() ?: return false
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val target = if (focused != null && focused.isEditable) focused else findEditableNode(root)
         target ?: return false
@@ -1610,8 +1671,8 @@ class PyAccessibilityService : AccessibilityService() {
 
     fun readScreenJson(): String {
         val arr = JSONArray()
-        val root = rootInActiveWindow ?: return arr.toString()
-        collectNodes(root, arr, 150)
+        val root = pickTargetRoot() ?: return arr.toString()
+        collectNodes(root, arr, 400)
         return arr.toString()
     }
 
@@ -1643,14 +1704,15 @@ class PyAccessibilityService : AccessibilityService() {
         if (arr.length() >= limit) return
         val t = node.text?.toString()?.trim() ?: ""
         val d = node.contentDescription?.toString()?.trim() ?: ""
-        if (t.isNotEmpty() || d.isNotEmpty() || node.isClickable) {
+        val pkg = node.packageName?.toString() ?: ""
+        if (pkg != packageName && (t.isNotEmpty() || d.isNotEmpty() || node.isClickable)) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
             arr.put(JSONObject().apply {
                 put("text", t)
                 put("desc", d)
                 put("id", node.viewIdResourceName ?: "")
-                put("pkg", node.packageName?.toString() ?: "")
+                put("pkg", pkg)
                 put("clickable", node.isClickable)
                 put("x", rect.centerX())
                 put("y", rect.centerY())
@@ -1664,12 +1726,61 @@ class PyAccessibilityService : AccessibilityService() {
     }
 }
 
+class NavIntentActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleIncoming(intent)
+        finish()
+    }
+
+    private fun handleIncoming(intent: Intent?) {
+        val i = intent ?: return
+        val action = i.action ?: ""
+        val extraText = i.getStringExtra(Intent.EXTRA_TEXT) ?: ""
+        val subject = i.getStringExtra(Intent.EXTRA_SUBJECT) ?: ""
+        val dataUri = i.dataString ?: ""
+
+        if (extraText.isBlank() && dataUri.isBlank() && subject.isBlank()) return
+
+        val payload = JSONObject().apply {
+            put("action", action)
+            put("text", extraText)
+            put("subject", subject)
+            put("uri", dataUri)
+            put("ts", System.currentTimeMillis())
+        }.toString()
+
+        PyAccessibilityService.lastSharedDest = payload
+        try {
+            val base = getExternalFilesDir("workspace") ?: File(filesDir, "workspace")
+            if (!base.exists()) base.mkdirs()
+            File(base, "shared_intent.json").writeText(payload)
+        } catch (_: Exception) {
+        }
+
+        val svc = PyAccessibilityService.instance
+        if (svc != null && svc.isFloatingActive()) {
+            svc.notifySharedDest(payload)
+            Toast.makeText(applicationContext, "Destination sent to Galli Co-Pilot", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val launch = Intent(this, MainActivity::class.java).apply {
+            putExtra("shared_dest", payload)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        startActivity(launch)
+    }
+}
+
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
     private lateinit var nativeCore: NativeCore
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingPhotoUri: Uri? = null
+    private var pageReady = false
+    private var pendingSharedDest: String? = null
 
     private val REQ_IMPORT_PY = 1001
     private val REQ_TAKE_PICTURE = 1002
@@ -1688,6 +1799,7 @@ class MainActivity : Activity() {
         window.navigationBarColor = Color.parseColor("#09090b")
 
         nativeCore = NativeCore(this, this)
+        pendingSharedDest = intent?.getStringExtra("shared_dest")
 
         webView = WebView(this)
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -1738,6 +1850,14 @@ class MainActivity : Activity() {
                 }
                 return super.shouldInterceptRequest(view, request)
             }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                pageReady = true
+                pendingSharedDest?.let { payload ->
+                    pendingSharedDest = null
+                    dispatchSharedDestToWebView(payload)
+                }
+            }
         }
 
         setContentView(webView)
@@ -1748,6 +1868,26 @@ class MainActivity : Activity() {
             "UTF-8",
             "https://pyapps.local/"
         )
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val payload = intent?.getStringExtra("shared_dest") ?: return
+        if (pageReady) {
+            dispatchSharedDestToWebView(payload)
+        } else {
+            pendingSharedDest = payload
+        }
+    }
+
+    private fun dispatchSharedDestToWebView(payload: String) {
+        mainHandler.post {
+            webView.evaluateJavascript(
+                "window._onNativeSharedDest && window._onNativeSharedDest(${JSONObject.quote(payload)});",
+                null
+            )
+        }
     }
 
     fun launchFilePicker() {
@@ -2144,6 +2284,7 @@ class MainActivity : Activity() {
     let pyodide = null;
     let activeNamespace = null;
     let isAppRunning = false;
+    let pendingAutoLaunchShared = null;
 
     const DEMO_NAME = "demo_native_control.py";
     const DEMO_CODE = [
@@ -2256,6 +2397,38 @@ class MainActivity : Activity() {
       })
     };
 
+    function pickNavApp() {
+      const apps = JSON.parse(AndroidNative.listApps());
+      const byCapability = apps.find(a => a.code.includes("getSharedDest") || a.code.includes("Galli Co-Pilot"));
+      if (byCapability) return byCapability;
+      const last = localStorage.getItem("_host_last_app");
+      if (last) {
+        const hit = apps.find(a => a.name === last);
+        if (hit) return hit;
+      }
+      return apps.find(a => a.name !== DEMO_NAME) || null;
+    }
+
+    window._onNativeSharedDest = (jsonStr) => {
+      if (isAppRunning && activeNamespace) {
+        if (activeNamespace.has("on_shared_dest")) {
+          callPythonFunction("on_shared_dest", [jsonStr]).catch(console.error);
+        }
+        if (typeof window._onSharedDest === "function") {
+          window._onSharedDest(jsonStr);
+        }
+        return;
+      }
+      pendingAutoLaunchShared = jsonStr;
+      if (pyodide) {
+        const target = pickNavApp();
+        if (target) {
+          pendingAutoLaunchShared = null;
+          launchApp(target.name, target.code);
+        }
+      }
+    };
+
     window._onNativeImport = () => renderAppList();
     window._onNativePicture = (uri, dataUrl) => {
       if (activeNamespace && activeNamespace.has("on_picture")) {
@@ -2326,6 +2499,13 @@ class MainActivity : Activity() {
         ].join("\n"));
         dot.classList.add("ready");
         status.innerText = "Engine Ready (Offline)";
+        if (pendingAutoLaunchShared && !isAppRunning) {
+          const target = pickNavApp();
+          if (target) {
+            pendingAutoLaunchShared = null;
+            launchApp(target.name, target.code);
+          }
+        }
       } catch (err) {
         status.innerText = "Engine Error";
         console.error(err);
@@ -2425,6 +2605,7 @@ class MainActivity : Activity() {
         return;
       }
 
+      try { localStorage.setItem("_host_last_app", name); } catch (_) {}
       AndroidNative.setActiveCode(code);
       document.getElementById("_host_launcher").style.display = "none";
       const stage = document.getElementById("_host_stage");
@@ -2497,7 +2678,6 @@ class MainActivity : Activity() {
       document.getElementById("_host_modal").classList.remove("open");
     }
 
-    // Paste straight from the native clipboard (no keyboard/IME size limits).
     function pasteFromClipboard() {
       const ta = document.getElementById("_host_ed_code");
       let text = "";
