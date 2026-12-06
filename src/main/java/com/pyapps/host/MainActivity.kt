@@ -1118,7 +1118,7 @@ class PyAccessibilityService : AccessibilityService() {
         val pkg = ev.packageName?.toString() ?: ""
         if (ev.eventType != AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) return
         try {
-            val notif: Notification? = ev.parcelableData as? Notification ?: return
+            val notif: Notification = (ev.parcelableData as? Notification) ?: return
 
             val o = JSONObject()
             o.put("pkg", pkg)
