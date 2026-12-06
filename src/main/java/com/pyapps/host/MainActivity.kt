@@ -16,6 +16,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Path
@@ -217,6 +221,8 @@ class NativeCore(
     fun setActiveCode(code: String) {
         activeCode = code
     }
+
+    fun currentCode(): String = activeCode
 
     @JavascriptInterface
     fun importPyFile() {
@@ -612,6 +618,25 @@ class NativeCore(
     }
 
     @JavascriptInterface
+    fun updateChatHead(json: String): Boolean {
+        val svc = PyAccessibilityService.instance ?: return false
+        svc.updateChatHead(json)
+        return true
+    }
+
+    @JavascriptInterface
+    fun isChatHeadMuted(): Boolean {
+        return context.getSharedPreferences("pyapps_prefs", Context.MODE_PRIVATE)
+            .getBoolean("head_muted", false)
+    }
+
+    @JavascriptInterface
+    fun setChatHeadTapOpensPanel(enabled: Boolean) {
+        context.getSharedPreferences("pyapps_prefs", Context.MODE_PRIVATE)
+            .edit().putBoolean("head_tap_panel", enabled).apply()
+    }
+
+    @JavascriptInterface
     fun setAutoChatHead(enabled: Boolean) {
         context.getSharedPreferences("pyapps_prefs", Context.MODE_PRIVATE)
             .edit().putBoolean("auto_chat_head", enabled).apply()
@@ -918,6 +943,339 @@ class NativeCore(
                 @Suppress("DEPRECATION")
                 act.window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
             }
+        }
+    }
+}
+
+class ChatHeadView(ctx: Context) : View(ctx) {
+    var hState: String = "idle"
+    var glyph: String = "bolt"
+    var angleDeg: Float = 0f
+    var label: String = ""
+    var progress: Float = 0f
+    var pulse: Float = 1f
+
+    private val d = ctx.resources.displayMetrics.density
+    val discPx: Float = 56f * d
+    val padPx: Float = 8f * d
+
+    private val fillP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#0C131D")
+    }
+    private val shadowP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0C131D")
+        setShadowLayer(10f * d, 0f, 4f * d, Color.parseColor("#73000000"))
+    }
+    private val trackP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f * d
+        color = Color.parseColor("#1AFFFFFF")
+    }
+    private val arcP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f * d
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val glyphP = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val cutP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#0C131D")
+    }
+    private val strikeP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val textP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+        textSize = 10f * d
+        color = Color.parseColor("#F3F7FC")
+        fontFeatureSettings = "tnum"
+    }
+    private val oval = RectF()
+    private val path = Path()
+
+    init {
+        setLayerType(LAYER_TYPE_SOFTWARE, null)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val s = (discPx + 2f * padPx).toInt()
+        setMeasuredDimension(s, s)
+    }
+
+    private fun accentColor(): Int = when (hState) {
+        "offroute" -> Color.parseColor("#FFB300")
+        "gps_lost" -> Color.parseColor("#FF4757")
+        else -> Color.parseColor("#29B6F6")
+    }
+
+    private fun glyphColor(): Int = when (hState) {
+        "offroute" -> Color.parseColor("#FFB300")
+        "gps_lost" -> Color.parseColor("#FF4757")
+        else -> Color.parseColor("#F3F7FC")
+    }
+
+    private fun drawGlyph(c: Canvas, cx: Float, cy: Float, size: Float) {
+        glyphP.color = glyphColor()
+        c.save()
+        c.translate(cx - size / 2f, cy - size / 2f)
+        val sc = size / 24f
+        c.scale(sc, sc)
+        when (glyph) {
+            "arrow" -> {
+                c.rotate(angleDeg, 12f, 12f)
+                path.reset()
+                path.moveTo(12f, 3f)
+                path.lineTo(19f, 12f)
+                path.lineTo(14f, 12f)
+                path.lineTo(14f, 21f)
+                path.lineTo(10f, 21f)
+                path.lineTo(10f, 12f)
+                path.lineTo(5f, 12f)
+                path.close()
+                c.drawPath(path, glyphP)
+            }
+            "pause" -> {
+                c.drawRect(6f, 4f, 10.5f, 20f, glyphP)
+                c.drawRect(13.5f, 4f, 18f, 20f, glyphP)
+            }
+            "alert" -> {
+                path.reset()
+                path.moveTo(12f, 3f)
+                path.lineTo(22f, 20f)
+                path.lineTo(2f, 20f)
+                path.close()
+                c.drawPath(path, glyphP)
+                c.drawRect(11f, 9f, 13f, 15f, cutP)
+                c.drawCircle(12f, 17.6f, 1.2f, cutP)
+            }
+            "pin" -> {
+                path.reset()
+                path.moveTo(12f, 2f)
+                path.cubicTo(8f, 2f, 5f, 5f, 5f, 9f)
+                path.cubicTo(5f, 14f, 12f, 22f, 12f, 22f)
+                path.cubicTo(12f, 22f, 19f, 14f, 19f, 9f)
+                path.cubicTo(19f, 5f, 16f, 2f, 12f, 2f)
+                path.close()
+                c.drawPath(path, glyphP)
+                c.drawCircle(12f, 9f, 2.6f, cutP)
+                if (hState == "gps_lost") {
+                    strikeP.color = Color.parseColor("#0C131D")
+                    strikeP.strokeWidth = 5f
+                    c.drawLine(3f, 3f, 21f, 21f, strikeP)
+                    strikeP.color = glyphColor()
+                    strikeP.strokeWidth = 2.2f
+                    c.drawLine(3f, 3f, 21f, 21f, strikeP)
+                }
+            }
+            else -> {
+                path.reset()
+                path.moveTo(13f, 2f)
+                path.lineTo(3f, 14f)
+                path.lineTo(12f, 14f)
+                path.lineTo(11f, 22f)
+                path.lineTo(21f, 10f)
+                path.lineTo(12f, 10f)
+                path.close()
+                c.drawPath(path, glyphP)
+            }
+        }
+        c.restore()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = discPx / 2f * pulse
+        canvas.drawCircle(cx, cy, r, shadowP)
+        canvas.drawCircle(cx, cy, r, fillP)
+
+        val ringR = r - 2f * d
+        oval.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR)
+        arcP.color = accentColor()
+        if (hState == "navigating" || hState == "cue") {
+            canvas.drawArc(oval, 0f, 360f, false, trackP)
+            val sweep = 360f * progress.coerceIn(0f, 1f)
+            if (sweep > 0.5f) canvas.drawArc(oval, -90f, sweep, false, arcP)
+        } else {
+            canvas.drawArc(oval, 0f, 360f, false, arcP)
+        }
+
+        if (label.isNotEmpty()) {
+            drawGlyph(canvas, cx, cy - 7f * d, 20f * d)
+            canvas.drawText(label, cx, cy + 19f * d, textP)
+        } else {
+            drawGlyph(canvas, cx, cy, 26f * d)
+        }
+    }
+}
+
+class MiniActionView(ctx: Context, val kind: String, var labelText: String) : View(ctx) {
+    var active: Boolean = false
+    private val d = ctx.resources.displayMetrics.density
+    private val shadowP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#111C2A")
+        setShadowLayer(8f * d, 0f, 3f * d, Color.parseColor("#73000000"))
+    }
+    private val ringP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * d
+    }
+    private val iconP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.75f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.parseColor("#F3F7FC")
+    }
+    private val dotP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#F3F7FC")
+    }
+    private val pillP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E60C131D")
+    }
+    private val textP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+        textSize = 10f * d
+        letterSpacing = 0.04f
+        color = Color.parseColor("#F3F7FC")
+    }
+    private val rect = RectF()
+    private val path = Path()
+
+    init {
+        setLayerType(LAYER_TYPE_SOFTWARE, null)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        setMeasuredDimension((64f * d).toInt(), (72f * d).toInt())
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = 22f * d
+        canvas.drawCircle(cx, cy, 22f * d, shadowP)
+        ringP.color = if (active) Color.parseColor("#29B6F6") else Color.parseColor("#33FFFFFF")
+        canvas.drawCircle(cx, cy, 21f * d, ringP)
+
+        canvas.save()
+        val size = 20f * d
+        canvas.translate(cx - size / 2f, cy - size / 2f)
+        val sc = size / 24f
+        canvas.scale(sc, sc)
+        when (kind) {
+            "recentre" -> {
+                canvas.drawCircle(12f, 12f, 6f, iconP)
+                canvas.drawCircle(12f, 12f, 1.8f, dotP)
+                canvas.drawLine(12f, 2f, 12f, 6f, iconP)
+                canvas.drawLine(12f, 18f, 12f, 22f, iconP)
+                canvas.drawLine(2f, 12f, 6f, 12f, iconP)
+                canvas.drawLine(18f, 12f, 22f, 12f, iconP)
+            }
+            "mute" -> {
+                path.reset()
+                path.moveTo(4f, 9f)
+                path.lineTo(8f, 9f)
+                path.lineTo(13f, 5f)
+                path.lineTo(13f, 19f)
+                path.lineTo(8f, 15f)
+                path.lineTo(4f, 15f)
+                path.close()
+                canvas.drawPath(path, iconP)
+                if (active) {
+                    canvas.drawLine(16f, 9f, 21f, 15f, iconP)
+                    canvas.drawLine(21f, 9f, 16f, 15f, iconP)
+                } else {
+                    rect.set(10f, 8f, 20f, 16f)
+                    canvas.drawArc(rect, -45f, 90f, false, iconP)
+                }
+            }
+            else -> {
+                path.reset()
+                path.moveTo(18f, 14f)
+                path.lineTo(18f, 19f)
+                path.lineTo(5f, 19f)
+                path.lineTo(5f, 6f)
+                path.lineTo(10f, 6f)
+                canvas.drawPath(path, iconP)
+                path.reset()
+                path.moveTo(14f, 4f)
+                path.lineTo(20f, 4f)
+                path.lineTo(20f, 10f)
+                canvas.drawPath(path, iconP)
+                canvas.drawLine(20f, 4f, 11f, 13f, iconP)
+            }
+        }
+        canvas.restore()
+
+        val tw = textP.measureText(labelText) + 14f * d
+        rect.set(cx - tw / 2f, 48f * d, cx + tw / 2f, 66f * d)
+        canvas.drawRoundRect(rect, 9f * d, 9f * d, pillP)
+        canvas.drawText(labelText, cx, 61f * d, textP)
+    }
+}
+
+class DismissTargetView(ctx: Context) : View(ctx) {
+    private var on = false
+    private val d = ctx.resources.displayMetrics.density
+    private val discP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E6111C2A")
+        setShadowLayer(10f * d, 0f, 4f * d, Color.parseColor("#73000000"))
+    }
+    private val ringP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * d
+    }
+    private val xP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * d
+        strokeCap = Paint.Cap.ROUND
+        color = Color.parseColor("#F3F7FC")
+    }
+    private val textP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+        textSize = 11f * d
+        letterSpacing = 0.04f
+        color = Color.parseColor("#F3F7FC")
+    }
+
+    init {
+        setLayerType(LAYER_TYPE_SOFTWARE, null)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        setMeasuredDimension((160f * d).toInt(), (120f * d).toInt())
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        pivotX = w / 2f
+        pivotY = h - 36f * d
+    }
+
+    fun setActive(value: Boolean) {
+        if (on == value) return
+        on = value
+        val s = if (value) 1.3f else 1f
+        animate().scaleX(s).scaleY(s).setDuration(120).start()
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height - 36f * d
+        canvas.drawCircle(cx, cy, 36f * d, discP)
+        ringP.color = if (on) Color.parseColor("#FF4757") else Color.parseColor("#33FFFFFF")
+        canvas.drawCircle(cx, cy, 35f * d, ringP)
+        val k = 9f * d
+        canvas.drawLine(cx - k, cy - k, cx + k, cy + k, xP)
+        canvas.drawLine(cx - k, cy + k, cx + k, cy - k, xP)
+        if (on) {
+            canvas.drawText("RELEASE TO HIDE", cx, cy - 36f * d - 10f * d, textP)
         }
     }
 }
@@ -1502,26 +1860,162 @@ class PyAccessibilityService : AccessibilityService() {
         mainHandler.post { removeFloatingInternal() }
     }
 
-    // ---------------- Chat head (Messenger-style bubble) ----------------
-    private var headView: FrameLayout? = null
+    // ---------------- Chat head (designed presence) ----------------
+    private var headView: ChatHeadView? = null
     private var headParams: WindowManager.LayoutParams? = null
-    private var trashView: FrameLayout? = null
-    private var trashBg: GradientDrawable? = null
+    private var targetView: DismissTargetView? = null
+    private val fanViews = ArrayList<View>()
+    private var undoView: View? = null
     private var headAnim: ValueAnimator? = null
+    private var headTucked = false
+    private var headSide = 1
+    private var hsState = "idle"
+    private var hsGlyph = "bolt"
+    private var hsAngle = 0f
+    private var hsLabel = ""
+    private var hsProgress = 0f
+    private val tuckRunnable = Runnable { tuckHead() }
+    private val fanTimeout = Runnable { hideFan() }
+    private val undoHide = Runnable { hideUndo() }
+
+    private fun prefs() = getSharedPreferences("pyapps_prefs", Context.MODE_PRIVATE)
+
+    private fun haptic(ms: Long) {
+        try {
+            val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+            vib.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun headEdgeX(side: Int): Int {
+        val d = resources.displayMetrics.density
+        val w = resources.displayMetrics.widthPixels
+        val margin = 4f * d
+        val win = 72f * d
+        val pad = 8f * d
+        return if (side == 1) (w - margin - win + pad).toInt() else (margin - pad).toInt()
+    }
+
+    private fun headTuckX(side: Int): Int {
+        val d = resources.displayMetrics.density
+        val w = resources.displayMetrics.widthPixels
+        val disc = 56f * d
+        val pad = 8f * d
+        return if (side == 1) (w - disc / 2f - pad).toInt() else (-disc / 2f - pad).toInt()
+    }
+
+    private fun animateHeadX(toX: Int, durationMs: Long, onEnd: (() -> Unit)? = null) {
+        val p = headParams ?: return
+        val v = headView ?: return
+        headAnim?.cancel()
+        val from = p.x
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = durationMs
+        anim.interpolator = android.view.animation.DecelerateInterpolator()
+        anim.addUpdateListener { a ->
+            val t = a.animatedValue as Float
+            p.x = (from + (toX - from) * t).toInt()
+            try { wm?.updateViewLayout(v, p) } catch (_: Exception) {}
+        }
+        if (onEnd != null) {
+            anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    onEnd()
+                }
+            })
+        }
+        headAnim = anim
+        anim.start()
+    }
+
+    private fun scheduleTuck() {
+        mainHandler.removeCallbacks(tuckRunnable)
+        mainHandler.postDelayed(tuckRunnable, 3000)
+    }
+
+    private fun tuckHead() {
+        val v = headView ?: return
+        if (hsState == "cue" || headTucked || fanViews.isNotEmpty()) return
+        headTucked = true
+        animateHeadX(headTuckX(headSide), 240)
+        v.animate().alpha(0.55f).setDuration(240).start()
+    }
+
+    private fun untuckHead() {
+        val v = headView ?: return
+        if (headTucked) {
+            headTucked = false
+            animateHeadX(headEdgeX(headSide), 220)
+        }
+        v.animate().alpha(1f).setDuration(220).start()
+        scheduleTuck()
+    }
+
+    private fun pulseHead() {
+        val v = headView ?: return
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = 220L
+        anim.addUpdateListener { a ->
+            val t = a.animatedValue as Float
+            v.pulse = 1f + 0.12f * Math.sin(Math.PI * t).toFloat()
+            v.invalidate()
+        }
+        anim.start()
+    }
+
+    private fun applyHeadState() {
+        val v = headView ?: return
+        v.hState = hsState
+        v.glyph = hsGlyph
+        v.angleDeg = hsAngle
+        v.label = hsLabel
+        v.progress = hsProgress
+        v.invalidate()
+    }
+
+    fun updateChatHead(json: String) {
+        mainHandler.post {
+            try {
+                val o = JSONObject(json)
+                val newState = o.optString("state", hsState)
+                hsGlyph = o.optString("glyph", hsGlyph)
+                hsAngle = o.optDouble("angleDeg", hsAngle.toDouble()).toFloat()
+                hsLabel = o.optString("label", hsLabel).take(4)
+                hsProgress = o.optDouble("progress", hsProgress.toDouble()).toFloat().coerceIn(0f, 1f)
+                val enteredCue = newState == "cue" && hsState != "cue"
+                hsState = newState
+                applyHeadState()
+                if (enteredCue) {
+                    pulseHead()
+                    untuckHead()
+                    haptic(25)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     fun hideChatHead() {
-        mainHandler.post { removeChatHeadInternal() }
+        mainHandler.post {
+            removeChatHeadInternal()
+            hideUndo()
+        }
     }
 
     private fun removeChatHeadInternal() {
         headAnim?.cancel()
         headAnim = null
-        hideTrash()
+        mainHandler.removeCallbacks(tuckRunnable)
+        mainHandler.removeCallbacks(fanTimeout)
+        hideFan()
+        hideTarget()
         headView?.let {
             try { wm?.removeView(it) } catch (_: Exception) {}
         }
         headView = null
         headParams = null
+        headTucked = false
     }
 
     private fun openHostApp() {
@@ -1535,175 +2029,342 @@ class PyAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun showTrash(windowMgr: WindowManager) {
-        if (trashView != null) return
-        val density = resources.displayMetrics.density
+    private fun dispatchHeadAction(name: String) {
+        val js = "window._onChatHeadAction && window._onChatHeadAction(${JSONObject.quote(name)});"
+        try { MainActivity.hostWebView?.evaluateJavascript(js, null) } catch (_: Exception) {}
+        try { floatWebView?.evaluateJavascript(js, null) } catch (_: Exception) {}
+    }
+
+    // ----- dismiss target -----
+    private fun showTarget(windowMgr: WindowManager) {
+        if (targetView != null) return
+        val d = resources.displayMetrics.density
         val dm = resources.displayMetrics
-        val sizePx = (68 * density).toInt()
-        val bottomPx = (56 * density).toInt()
-        val bg = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(Color.parseColor("#CC111C2A"))
-            setStroke((2 * density).toInt(), Color.parseColor("#66FFFFFF"))
-        }
-        val tv = TextView(this).apply {
-            text = "\u2715"
-            textSize = 24f
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-        }
-        val box = FrameLayout(this).apply {
-            background = bg
-            addView(tv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            alpha = 0f
-        }
+        val w = (160f * d).toInt()
+        val h = (120f * d).toInt()
+        val tv = DismissTargetView(this)
         val lp = WindowManager.LayoutParams(
-            sizePx,
-            sizePx,
+            w,
+            h,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dm.widthPixels / 2 - sizePx / 2
-            y = dm.heightPixels - bottomPx - sizePx
+            x = dm.widthPixels / 2 - w / 2
+            y = dm.heightPixels - h - (40f * d).toInt()
         }
+        tv.alpha = 0f
         try {
-            windowMgr.addView(box, lp)
-            trashView = box
-            trashBg = bg
-            box.animate().alpha(1f).setDuration(140).start()
+            windowMgr.addView(tv, lp)
+            targetView = tv
+            tv.animate().alpha(1f).setDuration(140).start()
         } catch (_: Exception) {
         }
     }
 
-    private fun highlightTrash(on: Boolean) {
-        val v = trashView ?: return
-        trashBg?.setColor(Color.parseColor(if (on) "#E6FF4757" else "#CC111C2A"))
-        val sc = if (on) 1.3f else 1f
-        v.animate().scaleX(sc).scaleY(sc).setDuration(120).start()
-    }
-
-    private fun hideTrash() {
-        val v = trashView ?: return
-        trashView = null
-        trashBg = null
+    private fun hideTarget() {
+        val v = targetView ?: return
+        targetView = null
         try { wm?.removeView(v) } catch (_: Exception) {}
     }
 
-    fun showChatHead() {
-        mainHandler.post {
-            removeChatHeadInternal()
-            removeFloatingInternal()
-            val windowMgr = wm ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)
-            wm = windowMgr
-            val density = resources.displayMetrics.density
-            val dm0 = resources.displayMetrics
-            val sizePx = (56 * density).toInt()
-            val margin = (4 * density).toInt()
+    // ----- long-press fan -----
+    private fun hideFan() {
+        mainHandler.removeCallbacks(fanTimeout)
+        for (v in fanViews) {
+            try { wm?.removeView(v) } catch (_: Exception) {}
+        }
+        fanViews.clear()
+    }
 
-            val params = WindowManager.LayoutParams(
-                sizePx,
-                sizePx,
+    private fun showFan() {
+        val p = headParams ?: return
+        val windowMgr = wm ?: return
+        hideFan()
+        val dm = resources.displayMetrics
+        val d = dm.density
+        val hx = p.x + 36f * d
+        val hy = p.y + 36f * d
+        val base = if (headSide == 1) 180.0 else 0.0
+        val angles = doubleArrayOf(base - 55.0, base, base + 55.0)
+        val kinds = arrayOf("recentre", "mute", "open")
+        val muted = prefs().getBoolean("head_muted", false)
+        val labels = arrayOf("RECENTRE", if (muted) "UNMUTE" else "MUTE", "OPEN")
+        val vw = (64f * d).toInt()
+        val vh = (72f * d).toInt()
+        for (i in 0..2) {
+            val a = Math.toRadians(angles[i])
+            val cx = hx + (Math.cos(a) * 92.0 * d).toFloat()
+            val cy = hy - (Math.sin(a) * 92.0 * d).toFloat()
+            val v = MiniActionView(this, kinds[i], labels[i])
+            v.active = (i == 1 && muted)
+            val lp = WindowManager.LayoutParams(
+                vw,
+                vh,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                x = dm0.widthPixels - sizePx - margin
-                y = (dm0.heightPixels * 0.35f).toInt()
+                x = (cx - vw / 2f).toInt().coerceIn(0, (dm.widthPixels - vw).coerceAtLeast(0))
+                y = (cy - 22f * d).toInt().coerceIn(0, (dm.heightPixels - vh).coerceAtLeast(0))
+            }
+            val kind = kinds[i]
+            v.setOnClickListener { onFanAction(kind) }
+            v.alpha = 0f
+            v.scaleX = 0.4f
+            v.scaleY = 0.4f
+            try {
+                windowMgr.addView(v, lp)
+                fanViews.add(v)
+                v.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(30L * i).setDuration(150).start()
+            } catch (_: Exception) {
+            }
+        }
+        mainHandler.postDelayed(fanTimeout, 3000)
+    }
+
+    private fun onFanAction(kind: String) {
+        hideFan()
+        when (kind) {
+            "recentre" -> dispatchHeadAction("recentre")
+            "mute" -> {
+                val m = !prefs().getBoolean("head_muted", false)
+                prefs().edit().putBoolean("head_muted", m).apply()
+                dispatchHeadAction(if (m) "mute" else "unmute")
+            }
+            else -> {
+                openHostApp()
+                removeChatHeadInternal()
+            }
+        }
+        scheduleTuck()
+    }
+
+    // ----- undo pill -----
+    private fun hideUndo() {
+        mainHandler.removeCallbacks(undoHide)
+        val v = undoView ?: return
+        undoView = null
+        try { wm?.removeView(v) } catch (_: Exception) {}
+    }
+
+    private fun showUndo(px: Int, py: Int) {
+        hideUndo()
+        val windowMgr = wm ?: return
+        val d = resources.displayMetrics.density
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((16f * d).toInt(), 0, (8f * d).toInt(), 0)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F2111C2A"))
+                cornerRadius = 999f
+                setStroke((1f * d).toInt().coerceAtLeast(1), Color.parseColor("#1AFFFFFF"))
+            }
+        }
+        val msg = TextView(this).apply {
+            text = "Dot hidden"
+            textSize = 13f
+            setTextColor(Color.parseColor("#F3F7FC"))
+        }
+        val undo = TextView(this).apply {
+            text = "UNDO"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.04f
+            setTextColor(Color.parseColor("#29B6F6"))
+            gravity = Gravity.CENTER
+            minWidth = (64f * d).toInt()
+            minHeight = (44f * d).toInt()
+            setOnClickListener {
+                hideUndo()
+                showChatHead(px, py)
+            }
+        }
+        row.addView(msg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        row.addView(undo, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (44f * d).toInt()))
+        val lp = WindowManager.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = (96f * d).toInt()
+        }
+        try {
+            windowMgr.addView(row, lp)
+            undoView = row
+            mainHandler.postDelayed(undoHide, 4000)
+        } catch (_: Exception) {
+        }
+    }
+
+    // ----- the head itself -----
+    fun showChatHead(startX: Int = Int.MIN_VALUE, startY: Int = Int.MIN_VALUE) {
+        mainHandler.post {
+            removeChatHeadInternal()
+            hideUndo()
+            removeFloatingInternal()
+            val windowMgr = wm ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+            wm = windowMgr
+            val dm0 = resources.displayMetrics
+            val d = dm0.density
+            val winPx = (72f * d).toInt()
+            val portrait = dm0.widthPixels < dm0.heightPixels
+            headSide = prefs().getInt("head_side", 1)
+            val savedY = prefs().getInt(if (portrait) "head_y_p" else "head_y_l", (dm0.heightPixels * 0.35f).toInt())
+
+            val params = WindowManager.LayoutParams(
+                winPx,
+                winPx,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = if (startX != Int.MIN_VALUE) startX else headEdgeX(headSide)
+                y = (if (startY != Int.MIN_VALUE) startY else savedY)
+                    .coerceIn(0, (dm0.heightPixels - winPx).coerceAtLeast(0))
             }
 
-            val icon = TextView(this).apply {
-                text = "\u26A1"
-                textSize = 24f
-                gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#29B6F6"))
-            }
-            val head = FrameLayout(this).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#F20C131D"))
-                    setStroke((2 * density).toInt(), Color.parseColor("#29B6F6"))
-                }
-                addView(icon, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            }
+            val head = ChatHeadView(this)
+            head.hState = hsState
+            head.glyph = hsGlyph
+            head.angleDeg = hsAngle
+            head.label = hsLabel
+            head.progress = hsProgress
 
             val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
             var downRawX = 0f
             var downRawY = 0f
-            var startX = 0
-            var startY = 0
+            var startPx = 0
+            var startPy = 0
             var moved = false
-            var overTrash = false
+            var longPressed = false
+            var overTarget = false
+            val longPress = Runnable {
+                if (!moved) {
+                    longPressed = true
+                    haptic(18)
+                    mainHandler.removeCallbacks(tuckRunnable)
+                    showFan()
+                }
+            }
 
             head.setOnTouchListener { _, event ->
                 val dm = resources.displayMetrics
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
                         headAnim?.cancel()
+                        mainHandler.removeCallbacks(tuckRunnable)
+                        mainHandler.removeCallbacks(fanTimeout)
+                        hideFan()
+                        if (headTucked) untuckHead() else head.animate().alpha(1f).setDuration(120).start()
                         downRawX = event.rawX
                         downRawY = event.rawY
-                        startX = params.x
-                        startY = params.y
+                        startPx = params.x
+                        startPy = params.y
                         moved = false
-                        overTrash = false
+                        longPressed = false
+                        overTarget = false
+                        mainHandler.postDelayed(longPress, 350)
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
+                        if (longPressed) return@setOnTouchListener true
                         val dx = event.rawX - downRawX
                         val dy = event.rawY - downRawY
                         if (!moved && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
                             moved = true
-                            showTrash(windowMgr)
+                            mainHandler.removeCallbacks(longPress)
+                            headAnim?.cancel()
+                            startPx = params.x - dx.toInt()
+                            startPy = params.y - dy.toInt()
+                            head.animate().scaleX(1.08f).scaleY(1.08f).setDuration(120).start()
+                            showTarget(windowMgr)
                         }
                         if (moved) {
-                            params.x = (startX + dx.toInt()).coerceIn(0, (dm.widthPixels - sizePx).coerceAtLeast(0))
-                            params.y = (startY + dy.toInt()).coerceIn(0, (dm.heightPixels - sizePx).coerceAtLeast(0))
-                            val trashSize = 68 * density
+                            val maxX = (dm.widthPixels - winPx).coerceAtLeast(0)
+                            val maxY = (dm.heightPixels - winPx).coerceAtLeast(0)
+                            params.x = (startPx + dx.toInt()).coerceIn(-winPx / 2, maxX + winPx / 2)
+                            params.y = (startPy + dy.toInt()).coerceIn(0, maxY)
                             val tx = dm.widthPixels / 2f
-                            val ty = dm.heightPixels - 56 * density - trashSize / 2f
-                            val hx = params.x + sizePx / 2f
-                            val hy = params.y + sizePx / 2f
-                            val near = Math.hypot((hx - tx).toDouble(), (hy - ty).toDouble()) < 84 * density
-                            if (near != overTrash) {
-                                overTrash = near
-                                highlightTrash(near)
+                            val ty = dm.heightPixels - 76f * d
+                            val hx = params.x + winPx / 2f
+                            val hy = params.y + winPx / 2f
+                            val near = Math.hypot((hx - tx).toDouble(), (hy - ty).toDouble()) < 84.0 * d
+                            if (near != overTarget) {
+                                overTarget = near
+                                targetView?.setActive(near)
+                                if (near) haptic(12)
                             }
-                            if (overTrash) {
-                                params.x = (tx - sizePx / 2f).toInt()
-                                params.y = (ty - sizePx / 2f).toInt()
+                            if (overTarget) {
+                                params.x = (tx - winPx / 2f).toInt()
+                                params.y = (ty - winPx / 2f).toInt()
                             }
                             try { windowMgr.updateViewLayout(head, params) } catch (_: Exception) {}
                         }
                         true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        mainHandler.removeCallbacks(longPress)
                         val wasMoved = moved
-                        val dropped = overTrash
+                        val dropped = overTarget
+                        val wasLong = longPressed
                         val isUp = event.action == MotionEvent.ACTION_UP
-                        hideTrash()
                         moved = false
-                        overTrash = false
+                        overTarget = false
+                        longPressed = false
                         if (wasMoved && dropped) {
-                            removeChatHeadInternal()
-                        } else if (!wasMoved && isUp) {
-                            openHostApp()
-                            removeChatHeadInternal()
-                        } else {
-                            val endX = if (params.x + sizePx / 2 < dm.widthPixels / 2) margin else dm.widthPixels - sizePx - margin
-                            val fromX = params.x
-                            val anim = ValueAnimator.ofFloat(0f, 1f)
-                            anim.duration = 180L
-                            anim.addUpdateListener { a ->
-                                val t = a.animatedValue as Float
-                                params.x = (fromX + (endX - fromX) * t).toInt()
-                                try { windowMgr.updateViewLayout(head, params) } catch (_: Exception) {}
+                            val px = startPx
+                            val py = startPy
+                            haptic(30)
+                            hideTarget()
+                            head.animate().scaleX(0.1f).scaleY(0.1f).alpha(0f).setDuration(180).start()
+                            mainHandler.postDelayed({
+                                if (headView === head) {
+                                    removeChatHeadInternal()
+                                    showUndo(px, py)
+                                }
+                            }, 190)
+                        } else if (wasMoved) {
+                            hideTarget()
+                            head.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                            headSide = if (params.x + winPx / 2 < dm.widthPixels / 2) 0 else 1
+                            val portraitNow = dm.widthPixels < dm.heightPixels
+                            prefs().edit()
+                                .putInt("head_side", headSide)
+                                .putInt(if (portraitNow) "head_y_p" else "head_y_l", params.y)
+                                .apply()
+                            animateHeadX(headEdgeX(headSide), 220) { scheduleTuck() }
+                        } else if (wasLong) {
+                            // fan stays open until an action, timeout or the next touch
+                        } else if (isUp) {
+                            val opensPanel = prefs().getBoolean("head_tap_panel", false)
+                            val code = nativeCore?.currentCode() ?: ""
+                            if (opensPanel && code.isNotBlank()) {
+                                removeChatHeadInternal()
+                                showFloating(code, 300, 420)
+                            } else {
+                                head.animate().scaleX(2.4f).scaleY(2.4f).alpha(0f).setDuration(240).start()
+                                openHostApp()
+                                mainHandler.postDelayed({
+                                    if (headView === head) removeChatHeadInternal()
+                                }, 260)
                             }
-                            headAnim = anim
-                            anim.start()
+                        } else {
+                            scheduleTuck()
                         }
                         true
                     }
@@ -1715,6 +2376,8 @@ class PyAccessibilityService : AccessibilityService() {
                 windowMgr.addView(head, params)
                 headView = head
                 headParams = params
+                headTucked = false
+                scheduleTuck()
             } catch (_: Exception) {
             }
         }
@@ -2057,6 +2720,7 @@ class MainActivity : Activity() {
         pendingSharedDest = intent?.getStringExtra("shared_dest")
 
         webView = WebView(this)
+        hostWebView = webView
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         webView.setBackgroundColor(Color.parseColor("#09090b"))
 
@@ -2327,11 +2991,15 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (hostWebView === webView) hostWebView = null
         nativeCore.release()
         super.onDestroy()
     }
 
     companion object {
+        @Volatile
+        var hostWebView: WebView? = null
+
         private val HOST_HTML = """
 <!DOCTYPE html>
 <html lang="en">
