@@ -594,6 +594,23 @@ class NativeCore(
     }
 
     @JavascriptInterface
+    fun showChatHead(): Boolean {
+        val svc = PyAccessibilityService.instance
+        if (svc == null) {
+            toast("Enable Automation in launcher first")
+            return false
+        }
+        svc.showChatHead()
+        mainHandler.post { activity?.moveTaskToBack(true) }
+        return true
+    }
+
+    @JavascriptInterface
+    fun hideChatHead() {
+        PyAccessibilityService.instance?.hideChatHead()
+    }
+
+    @JavascriptInterface
     fun resizeFloating(widthDp: Int, heightDp: Int): Boolean {
         return PyAccessibilityService.instance?.resizeFloating(widthDp, heightDp) ?: false
     }
@@ -1178,6 +1195,7 @@ class PyAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        hideChatHead()
         closeFloating()
         nativeCore?.release()
         nativeCore = null
@@ -1186,6 +1204,7 @@ class PyAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        hideChatHead()
         closeFloating()
         nativeCore?.release()
         nativeCore = null
@@ -1468,6 +1487,224 @@ class PyAccessibilityService : AccessibilityService() {
 
     fun closeFloating() {
         mainHandler.post { removeFloatingInternal() }
+    }
+
+    // ---------------- Chat head (Messenger-style bubble) ----------------
+    private var headView: FrameLayout? = null
+    private var headParams: WindowManager.LayoutParams? = null
+    private var trashView: FrameLayout? = null
+    private var trashBg: GradientDrawable? = null
+    private var headAnim: ValueAnimator? = null
+
+    fun hideChatHead() {
+        mainHandler.post { removeChatHeadInternal() }
+    }
+
+    private fun removeChatHeadInternal() {
+        headAnim?.cancel()
+        headAnim = null
+        hideTrash()
+        headView?.let {
+            try { wm?.removeView(it) } catch (_: Exception) {}
+        }
+        headView = null
+        headParams = null
+    }
+
+    private fun openHostApp() {
+        try {
+            val launch = packageManager.getLaunchIntentForPackage(packageName)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                startActivity(launch)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showTrash(windowMgr: WindowManager) {
+        if (trashView != null) return
+        val density = resources.displayMetrics.density
+        val dm = resources.displayMetrics
+        val sizePx = (68 * density).toInt()
+        val bottomPx = (56 * density).toInt()
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#CC111C2A"))
+            setStroke((2 * density).toInt(), Color.parseColor("#66FFFFFF"))
+        }
+        val tv = TextView(this).apply {
+            text = "\u2715"
+            textSize = 24f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+        }
+        val box = FrameLayout(this).apply {
+            background = bg
+            addView(tv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            alpha = 0f
+        }
+        val lp = WindowManager.LayoutParams(
+            sizePx,
+            sizePx,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dm.widthPixels / 2 - sizePx / 2
+            y = dm.heightPixels - bottomPx - sizePx
+        }
+        try {
+            windowMgr.addView(box, lp)
+            trashView = box
+            trashBg = bg
+            box.animate().alpha(1f).setDuration(140).start()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun highlightTrash(on: Boolean) {
+        val v = trashView ?: return
+        trashBg?.setColor(Color.parseColor(if (on) "#E6FF4757" else "#CC111C2A"))
+        val sc = if (on) 1.3f else 1f
+        v.animate().scaleX(sc).scaleY(sc).setDuration(120).start()
+    }
+
+    private fun hideTrash() {
+        val v = trashView ?: return
+        trashView = null
+        trashBg = null
+        try { wm?.removeView(v) } catch (_: Exception) {}
+    }
+
+    fun showChatHead() {
+        mainHandler.post {
+            removeChatHeadInternal()
+            removeFloatingInternal()
+            val windowMgr = wm ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+            wm = windowMgr
+            val density = resources.displayMetrics.density
+            val dm0 = resources.displayMetrics
+            val sizePx = (56 * density).toInt()
+            val margin = (4 * density).toInt()
+
+            val params = WindowManager.LayoutParams(
+                sizePx,
+                sizePx,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = dm0.widthPixels - sizePx - margin
+                y = (dm0.heightPixels * 0.35f).toInt()
+            }
+
+            val icon = TextView(this).apply {
+                text = "\u26A1"
+                textSize = 24f
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#29B6F6"))
+            }
+            val head = FrameLayout(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#F20C131D"))
+                    setStroke((2 * density).toInt(), Color.parseColor("#29B6F6"))
+                }
+                addView(icon, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            }
+
+            val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+            var downRawX = 0f
+            var downRawY = 0f
+            var startX = 0
+            var startY = 0
+            var moved = false
+            var overTrash = false
+
+            head.setOnTouchListener { _, event ->
+                val dm = resources.displayMetrics
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        headAnim?.cancel()
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        startX = params.x
+                        startY = params.y
+                        moved = false
+                        overTrash = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.rawX - downRawX
+                        val dy = event.rawY - downRawY
+                        if (!moved && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
+                            moved = true
+                            showTrash(windowMgr)
+                        }
+                        if (moved) {
+                            params.x = (startX + dx.toInt()).coerceIn(0, (dm.widthPixels - sizePx).coerceAtLeast(0))
+                            params.y = (startY + dy.toInt()).coerceIn(0, (dm.heightPixels - sizePx).coerceAtLeast(0))
+                            val trashSize = 68 * density
+                            val tx = dm.widthPixels / 2f
+                            val ty = dm.heightPixels - 56 * density - trashSize / 2f
+                            val hx = params.x + sizePx / 2f
+                            val hy = params.y + sizePx / 2f
+                            val near = Math.hypot((hx - tx).toDouble(), (hy - ty).toDouble()) < 84 * density
+                            if (near != overTrash) {
+                                overTrash = near
+                                highlightTrash(near)
+                            }
+                            if (overTrash) {
+                                params.x = (tx - sizePx / 2f).toInt()
+                                params.y = (ty - sizePx / 2f).toInt()
+                            }
+                            try { windowMgr.updateViewLayout(head, params) } catch (_: Exception) {}
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        val wasMoved = moved
+                        val dropped = overTrash
+                        val isUp = event.action == MotionEvent.ACTION_UP
+                        hideTrash()
+                        moved = false
+                        overTrash = false
+                        if (wasMoved && dropped) {
+                            removeChatHeadInternal()
+                        } else if (!wasMoved && isUp) {
+                            openHostApp()
+                            removeChatHeadInternal()
+                        } else {
+                            val endX = if (params.x + sizePx / 2 < dm.widthPixels / 2) margin else dm.widthPixels - sizePx - margin
+                            val fromX = params.x
+                            val anim = ValueAnimator.ofFloat(0f, 1f)
+                            anim.duration = 180L
+                            anim.addUpdateListener { a ->
+                                val t = a.animatedValue as Float
+                                params.x = (fromX + (endX - fromX) * t).toInt()
+                                try { windowMgr.updateViewLayout(head, params) } catch (_: Exception) {}
+                            }
+                            headAnim = anim
+                            anim.start()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            try {
+                windowMgr.addView(head, params)
+                headView = head
+                headParams = params
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun removeFloatingInternal() {
@@ -2051,6 +2288,11 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             ""
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        PyAccessibilityService.instance?.hideChatHead()
     }
 
     override fun onDestroy() {
