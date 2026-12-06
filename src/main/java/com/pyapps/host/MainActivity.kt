@@ -15,6 +15,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Path
@@ -51,6 +52,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -1784,6 +1786,8 @@ class MainActivity : Activity() {
 
     private val REQ_IMPORT_PY = 1001
     private val REQ_TAKE_PICTURE = 1002
+    private val REQ_FILE_CHOOSER = 1004
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
 
     private val appsDir: File by lazy {
         File(filesDir, "apps").apply { if (!exists()) mkdirs() }
@@ -1817,6 +1821,29 @@ class MainActivity : Activity() {
 
         webView.addJavascriptInterface(nativeCore, "AndroidNative")
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                view: WebView?,
+                callback: ValueCallback<Array<Uri>>?,
+                params: WebChromeClient.FileChooserParams?
+            ): Boolean {
+                fileChooserCallback?.onReceiveValue(null)
+                fileChooserCallback = callback
+                return try {
+                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_MIME_TYPES, params?.acceptTypes?.filter { it.isNotBlank() }?.toTypedArray() ?: arrayOf("*/*"))
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE)
+                    }
+                    startActivityForResult(intent, REQ_FILE_CHOOSER)
+                    true
+                } catch (_: Exception) {
+                    fileChooserCallback?.onReceiveValue(null)
+                    fileChooserCallback = null
+                    false
+                }
+            }
+
             override fun onGeolocationPermissionsShowPrompt(
                 origin: String?,
                 callback: GeolocationPermissions.Callback?
@@ -1935,6 +1962,22 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+
+        if (requestCode == REQ_FILE_CHOOSER) {
+            val cb = fileChooserCallback
+            fileChooserCallback = null
+            var result: Array<Uri>? = null
+            if (resultCode == RESULT_OK && data != null) {
+                val clip = data.clipData
+                result = if (clip != null) {
+                    Array(clip.itemCount) { clip.getItemAt(it).uri }
+                } else {
+                    data.data?.let { arrayOf(it) }
+                }
+            }
+            cb?.onReceiveValue(result)
+            return
+        }
 
         if (requestCode == REQ_IMPORT_PY && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
