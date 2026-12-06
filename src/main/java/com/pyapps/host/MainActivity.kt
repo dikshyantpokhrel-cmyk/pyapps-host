@@ -34,6 +34,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -608,6 +609,18 @@ class NativeCore(
     @JavascriptInterface
     fun hideChatHead() {
         PyAccessibilityService.instance?.hideChatHead()
+    }
+
+    @JavascriptInterface
+    fun setAutoChatHead(enabled: Boolean) {
+        context.getSharedPreferences("pyapps_prefs", Context.MODE_PRIVATE)
+            .edit().putBoolean("auto_chat_head", enabled).apply()
+    }
+
+    @JavascriptInterface
+    fun getAutoChatHead(): Boolean {
+        return context.getSharedPreferences("pyapps_prefs", Context.MODE_PRIVATE)
+            .getBoolean("auto_chat_head", true)
     }
 
     @JavascriptInterface
@@ -2019,6 +2032,7 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingPhotoUri: Uri? = null
     private var pageReady = false
+    private var suppressAutoHead = false
     private var pendingSharedDest: String? = null
 
     private val REQ_IMPORT_PY = 1001
@@ -2065,6 +2079,7 @@ class MainActivity : Activity() {
             ): Boolean {
                 fileChooserCallback?.onReceiveValue(null)
                 fileChooserCallback = callback
+                suppressAutoHead = true
                 return try {
                     val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
@@ -2160,6 +2175,7 @@ class MainActivity : Activity() {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
             }
+            suppressAutoHead = true
             startActivityForResult(intent, REQ_IMPORT_PY)
         }
     }
@@ -2180,6 +2196,7 @@ class MainActivity : Activity() {
                     val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
                         putExtra(MediaStore.EXTRA_OUTPUT, uri)
                     }
+                    suppressAutoHead = true
                     startActivityForResult(intent, REQ_TAKE_PICTURE)
                 }
             } catch (e: Exception) {
@@ -2199,6 +2216,7 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        suppressAutoHead = false
 
         if (requestCode == REQ_FILE_CHOOSER) {
             val cb = fileChooserCallback
@@ -2292,7 +2310,20 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        suppressAutoHead = false
         PyAccessibilityService.instance?.hideChatHead()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (suppressAutoHead || isFinishing) return
+        val enabled = getSharedPreferences("pyapps_prefs", MODE_PRIVATE).getBoolean("auto_chat_head", true)
+        if (!enabled) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && !pm.isInteractive) return
+        val svc = PyAccessibilityService.instance ?: return
+        if (svc.isFloatingActive()) return
+        svc.showChatHead()
     }
 
     override fun onDestroy() {
