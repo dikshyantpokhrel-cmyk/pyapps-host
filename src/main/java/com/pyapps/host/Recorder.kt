@@ -24,6 +24,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaCodec
@@ -89,6 +90,9 @@ object Recorder {
     @Volatile var appLevel = 0f
     @Volatile var appHeard = false
     @Volatile var micSilenced = false
+    @Volatile var audioMode = "normal"
+    @Volatile var silencedSec = 0.0
+    @Volatile var hitCommMode = false
     @Volatile var internalOn = false
     @Volatile var micOn = false
     @Volatile var error = ""
@@ -154,6 +158,8 @@ object Recorder {
             .put("micOn", micOn)
             .put("internalOn", internalOn)
             .put("micSilenced", micSilenced)
+            .put("audioMode", audioMode)
+            .put("silencedSec", silencedSec)
             .put("a11y", PyAccessibilityService.instance != null)
             .put("sdk", Build.VERSION.SDK_INT)
             .put("folder", tree?.let { DocumentsContract.getTreeDocumentId(it).substringAfter(':').ifBlank { "Storage root" } } ?: "")
@@ -192,6 +198,10 @@ object Recorder {
         phase = "arming"
         error = ""
         notice = ""
+        audioMode = "normal"
+        silencedSec = 0.0
+        hitCommMode = false
+        micSilenced = false
         samples = 0
         limitSec = prefs(c).getInt("limit", 0)
         main.post { Bubble.show() }
@@ -229,6 +239,14 @@ object Recorder {
         try {
             val v = c.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
             v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Exception) {}
+    }
+
+    fun buzzWarn(c: Context) {
+        if (!prefs(c).getBoolean("haptic", true)) return
+        try {
+            val v = c.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 120, 80, 120), -1))
         } catch (_: Exception) {}
     }
 
@@ -580,7 +598,7 @@ class RecEngine(
         try {
             if (Recorder.source(context) != "internal") {
                 val b = AudioRecord.Builder()
-                    .setAudioSource(MediaRecorder.AudioSource.MIC)
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
                     .setAudioFormat(format())
                     .setBufferSizeInBytes(bufferBytes())
                 // Not privacy sensitive, so a voice assistant can keep the mic at the same time.
@@ -638,6 +656,9 @@ class RecEngine(
         var chunks = 0
         var failure = ""
         val p = Recorder.prefs(context)
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        var wasSilenced = false
+        var lastWarnMs = 0L
         try {
             while (!stopping) {
                 if (dropInternal && videoCodec != null) {
@@ -697,9 +718,31 @@ class RecEngine(
                 Recorder.appLevel = level(appPeak)
                 if (appPeak > 200) Recorder.appHeard = true
 
-                if (++chunks % 25 == 0 && Build.VERSION.SDK_INT >= 29) {
-                    Recorder.micSilenced = mic?.activeRecordingConfiguration?.isClientSilenced == true
+                if (++chunks % 10 == 0) {
+                    if (Build.VERSION.SDK_INT >= 29 && mic != null) {
+                        Recorder.micSilenced = mic?.activeRecordingConfiguration?.isClientSilenced == true
+                    }
+                    audioManager?.let { am ->
+                        Recorder.audioMode = when (am.mode) {
+                            AudioManager.MODE_NORMAL -> "normal"
+                            AudioManager.MODE_RINGTONE -> "ringtone"
+                            AudioManager.MODE_IN_CALL -> "call"
+                            AudioManager.MODE_IN_COMMUNICATION -> "communication"
+                            else -> "other"
+                        }
+                        if (Recorder.phase == "recording" && (Recorder.audioMode == "communication" || Recorder.audioMode == "call")) {
+                            Recorder.hitCommMode = true
+                        }
+                    }
                 }
+                if (Recorder.phase == "recording" && Recorder.micSilenced) {
+                    Recorder.silencedSec += got.toDouble() / RATE
+                }
+                if (Recorder.phase == "recording" && Recorder.micSilenced && (!wasSilenced || System.currentTimeMillis() - lastWarnMs > 10_000)) {
+                    Recorder.buzzWarn(context)
+                    lastWarnMs = System.currentTimeMillis()
+                }
+                wasSilenced = Recorder.micSilenced
                 if (startUs == 0L) startUs = nowUs() - got * 1_000_000L / RATE
                 val paused = Recorder.phase == "paused"
                 followPause(paused)
@@ -729,12 +772,19 @@ class RecEngine(
         releaseAll()
         Recorder.micLevel = 0f
         Recorder.appLevel = 0f
+        Recorder.audioMode = "normal"
 
         val message = when {
             !finished -> { file.delete(); "Nothing was recorded" }
             Recorder.moveToFolder(context, file) -> "Saved ${file.name}"
             else -> "Kept inside the app. Choose a folder and it will be moved there."
         }.let { if (Recorder.notice.isEmpty()) it else "${Recorder.notice} $it" }
+            .let { base ->
+                if (Recorder.silencedSec >= 1.0) {
+                    val extra = if (Recorder.hitCommMode) " Another app used call mode (MODE_IN_COMMUNICATION) and locked the mic." else ""
+                    "$base Mic was muted by Android for ${Recorder.silencedSec.toInt()} seconds.$extra"
+                } else base
+            }
         Recorder.error = failure
         Recorder.notice = message
         Recorder.main.post { Toast.makeText(context, if (failure.isEmpty()) message else failure, Toast.LENGTH_SHORT).show() }
