@@ -485,6 +485,9 @@ class NativeCore(
     }
 
     @JavascriptInterface
+    fun recorder(action: String, arg: String): String = Recorder.handle(context, action, arg)
+
+    @JavascriptInterface
     fun startAudioRecording(filename: String): String {
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions()
@@ -2986,7 +2989,7 @@ class MainActivity : Activity() {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm != null && !pm.isInteractive) return
         val svc = PyAccessibilityService.instance ?: return
-        if (svc.isFloatingActive()) return
+        if (svc.isFloatingActive() || Bubble.isShowing()) return
         svc.showChatHead()
     }
 
