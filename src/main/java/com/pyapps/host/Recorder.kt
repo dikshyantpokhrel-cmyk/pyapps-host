@@ -16,9 +16,12 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Point
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
@@ -44,8 +47,10 @@ import android.os.Process
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.DocumentsContract
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
@@ -62,6 +67,16 @@ import kotlin.math.abs
 import kotlin.math.log10
 
 private const val RATE = 48000
+
+/** Screen video presets: short side in pixels, frames per second, bits per second. */
+private class Video(val side: Int, val fps: Int, val bitrate: Int)
+
+private val VIDEO = mapOf(
+    "tiny" to Video(360, 10, 200_000),
+    "low" to Video(480, 15, 600_000),
+    "medium" to Video(720, 30, 2_500_000),
+    "high" to Video(1080, 30, 6_000_000)
+)
 
 /** Shared state and the single entry point used by AndroidNative.recorder(action, arg). */
 object Recorder {
@@ -83,6 +98,9 @@ object Recorder {
     fun prefs(c: Context) = c.applicationContext.getSharedPreferences("recorder", Context.MODE_PRIVATE)
     fun bubbleDp(c: Context) = prefs(c).getInt("bubble", 68)
     fun source(c: Context) = prefs(c).getString("source", "both") ?: "both"
+    fun video(c: Context) = prefs(c).getString("video", "low") ?: "low"
+    fun isRecording(name: String) = name.endsWith(".m4a") || name.endsWith(".mp4")
+    fun mime(name: String) = if (name.endsWith(".mp4")) "video/mp4" else "audio/mp4"
     fun privateDir(c: Context): File =
         File(c.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: c.filesDir, "recorder").apply { mkdirs() }
 
@@ -146,8 +164,9 @@ object Recorder {
                 .put("bubble", bubbleDp(c))
                 .put("limit", p.getInt("limit", 0))
                 .put("source", source(c))
-                .put("micGain", p.getInt("micGain", 100))
-                .put("appGain", p.getInt("appGain", 100))
+                .put("video", video(c))
+                .put("micVol", p.getInt("micVol", 100))
+                .put("appVol", p.getInt("appVol", 100))
                 .put("kbps", p.getInt("kbps", 128))
                 .put("haptic", p.getBoolean("haptic", true)))
             .toString()
@@ -158,9 +177,10 @@ object Recorder {
         if (j.has("bubble")) e.putInt("bubble", j.getInt("bubble").coerceIn(48, 120))
         if (j.has("limit")) e.putInt("limit", j.getInt("limit").coerceIn(0, 6 * 3600))
         if (j.has("source")) e.putString("source", j.getString("source"))
-        if (j.has("micGain")) e.putInt("micGain", j.getInt("micGain").coerceIn(50, 400))
-        if (j.has("appGain")) e.putInt("appGain", j.getInt("appGain").coerceIn(50, 400))
-        if (j.has("kbps")) e.putInt("kbps", j.getInt("kbps").coerceIn(64, 192))
+        if (j.has("video")) e.putString("video", j.getString("video"))
+        if (j.has("micVol")) e.putInt("micVol", j.getInt("micVol").coerceIn(50, 300))
+        if (j.has("appVol")) e.putInt("appVol", j.getInt("appVol").coerceIn(50, 300))
+        if (j.has("kbps")) e.putInt("kbps", j.getInt("kbps").coerceIn(32, 192))
         if (j.has("haptic")) e.putBoolean("haptic", j.getBoolean("haptic"))
         e.apply()
         if (j.has("limit") && phase != "idle") limitSec = j.getInt("limit").coerceIn(0, 6 * 3600)
@@ -234,7 +254,7 @@ object Recorder {
         var target: Uri? = null
         return try {
             val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-            target = DocumentsContract.createDocument(c.contentResolver, parent, "audio/mp4", file.name)
+            target = DocumentsContract.createDocument(c.contentResolver, parent, mime(file.name), file.name)
             c.contentResolver.openOutputStream(target!!)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
             file.delete()
             true
@@ -259,7 +279,7 @@ object Recorder {
     fun movePending(c: Context) {
         val busy = engine?.file
         privateDir(c).listFiles()?.forEach {
-            if (it != busy && it.name.endsWith(".m4a") && playable(it)) moveToFolder(c, it)
+            if (it != busy && isRecording(it.name) && playable(it)) moveToFolder(c, it)
         }
     }
 
@@ -279,7 +299,7 @@ object Recorder {
             )?.use { cur ->
                 while (cur.moveToNext()) {
                     val name = cur.getString(1) ?: continue
-                    if (!name.startsWith("Rec_") || !name.endsWith(".m4a")) continue
+                    if (!name.startsWith("Rec_") || !isRecording(name)) continue
                     items.add(JSONObject()
                         .put("id", DocumentsContract.buildDocumentUriUsingTree(tree, cur.getString(0)).toString())
                         .put("name", name).put("size", cur.getLong(2)).put("time", cur.getLong(3)).put("pending", false))
@@ -287,7 +307,7 @@ object Recorder {
             }
         }
         val busy = engine?.file
-        privateDir(c).listFiles()?.filter { it != busy && it.name.endsWith(".m4a") }?.forEach {
+        privateDir(c).listFiles()?.filter { it != busy && isRecording(it.name) }?.forEach {
             items.add(JSONObject().put("id", "").put("name", it.name).put("size", it.length())
                 .put("time", it.lastModified()).put("pending", true))
         }
@@ -296,13 +316,14 @@ object Recorder {
     }
 
     private fun open(c: Context, uri: Uri, share: Boolean) {
+        val type = c.contentResolver.getType(uri) ?: "video/mp4"
         val intent = if (share) {
-            val send = Intent(Intent.ACTION_SEND).setType("audio/mp4").putExtra(Intent.EXTRA_STREAM, uri)
+            val send = Intent(Intent.ACTION_SEND).setType(type).putExtra(Intent.EXTRA_STREAM, uri)
             send.clipData = ClipData.newRawUri("recording", uri)
             send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             Intent.createChooser(send, "Share recording")
         } else {
-            Intent(Intent.ACTION_VIEW).setDataAndType(uri, "audio/mp4")
+            Intent(Intent.ACTION_VIEW).setDataAndType(uri, type)
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         main.post {
@@ -346,8 +367,9 @@ class RecProxyActivity : Activity() {
     }
 
     private fun askProjection() {
-        if (Recorder.source(this) == "mic") { launchService(0, null); return }
-        if (Build.VERSION.SDK_INT < 29) { done("Phone audio needs Android 10 or newer. Choose Mic only."); return }
+        val phoneSound = Recorder.source(this) != "mic"
+        if (!phoneSound && Recorder.video(this) == "off") { launchService(0, null); return }
+        if (phoneSound && Build.VERSION.SDK_INT < 29) { done("Phone audio needs Android 10 or newer. Choose Voice only."); return }
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val ask = if (Build.VERSION.SDK_INT >= 34) {
             // Whole display: single-app sharing would capture only that app's sound.
@@ -359,7 +381,7 @@ class RecProxyActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == 2) {
             if (resultCode == RESULT_OK && data != null) launchService(resultCode, data)
-            else done("Screen sharing was declined, so phone audio cannot be recorded")
+            else done("Screen sharing was declined, so nothing was recorded")
         } else if (requestCode == 3) {
             val uri = data?.data
             if (resultCode == RESULT_OK && uri != null) {
@@ -445,7 +467,8 @@ class RecService : Service() {
                 .apply { acquire(7 * 3600 * 1000L) }
 
             val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
-            val engine = RecEngine(applicationContext, projection, File(Recorder.privateDir(this), "Rec_$stamp.m4a")) {
+            val ext = if (projection != null && Recorder.video(this) != "off") "mp4" else "m4a"
+            val engine = RecEngine(applicationContext, projection, File(Recorder.privateDir(this), "Rec_$stamp.$ext")) {
                 Recorder.main.post { finishUp() }
             }
             engine.open()
@@ -504,7 +527,7 @@ class RecService : Service() {
     }
 }
 
-/** Reads mic and phone audio, mixes them to mono AAC in an .m4a file. */
+/** Mixes mic and phone audio to mono AAC; optionally adds the screen as H.264 (.mp4). */
 class RecEngine(
     private val context: Context,
     private val projection: MediaProjection?,
@@ -520,6 +543,22 @@ class RecEngine(
     private var muxer: MediaMuxer? = null
     private var track = -1
     private val info = MediaCodec.BufferInfo()
+
+    private class Sample(val video: Boolean, val data: java.nio.ByteBuffer, val info: MediaCodec.BufferInfo)
+
+    private var videoCodec: MediaCodec? = null
+    private var display: VirtualDisplay? = null
+    private var surface: Surface? = null
+    private var videoTrack = -1
+    private var muxing = false
+    private val early = ArrayList<Sample>()   // samples that arrive before both tracks exist
+    private var startUs = 0L
+    private var pausedUs = 0L
+    private var pausedAtUs = 0L
+    private var lastVideoUs = -1L
+    private val videoInfo = MediaCodec.BufferInfo()
+
+    private fun nowUs() = System.nanoTime() / 1000
 
     fun requestStop() {
         stopping = true
@@ -548,7 +587,7 @@ class RecEngine(
                 if (Build.VERSION.SDK_INT >= 30) b.setPrivacySensitive(false)
                 mic = b.build()
             }
-            if (projection != null && Build.VERSION.SDK_INT >= 29) {
+            if (projection != null && Build.VERSION.SDK_INT >= 29 && Recorder.source(context) != "mic") {
                 val config = AudioPlaybackCaptureConfiguration.Builder(projection)
                     .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                     .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -572,6 +611,7 @@ class RecEngine(
                 start()
             }
             muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            if (file.name.endsWith(".mp4")) openVideo()
             mic?.startRecording()
             inner?.startRecording()
             check(mic == null || mic!!.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Microphone is unavailable" }
@@ -600,12 +640,16 @@ class RecEngine(
         val p = Recorder.prefs(context)
         try {
             while (!stopping) {
+                if (dropInternal && videoCodec != null) {
+                    Recorder.notice = "Android ended screen sharing (this happens on lock)."
+                    break
+                }
                 if (dropInternal && inner != null) {
                     releaseRecord(inner)
                     inner = null
                     Recorder.internalOn = false
                     Recorder.appLevel = 0f
-                    Recorder.notice = "Android ended screen sharing (this happens on lock). Still recording the mic."
+                    Recorder.notice = "Android ended screen sharing (this happens on lock), so only the mic was recorded after that."
                     if (mic == null) break
                 }
                 var got = 0
@@ -638,8 +682,8 @@ class RecEngine(
                 }
                 if (got == 0) continue
 
-                val micGain = p.getInt("micGain", 100) / 100f
-                val appGain = p.getInt("appGain", 100) / 100f
+                val micGain = p.getInt("micVol", 100) / 100f
+                val appGain = p.getInt("appVol", 100) / 100f
                 var micPeak = 0
                 var appPeak = 0
                 for (i in 0 until got) {
@@ -656,7 +700,11 @@ class RecEngine(
                 if (++chunks % 25 == 0 && Build.VERSION.SDK_INT >= 29) {
                     Recorder.micSilenced = mic?.activeRecordingConfiguration?.isClientSilenced == true
                 }
-                if (Recorder.phase == "paused") continue
+                if (startUs == 0L) startUs = nowUs() - got * 1_000_000L / RATE
+                val paused = Recorder.phase == "paused"
+                followPause(paused)
+                drainVideo(false)
+                if (paused) continue
 
                 encode(mix, got)
                 Recorder.samples += got
@@ -686,7 +734,7 @@ class RecEngine(
             !finished -> { file.delete(); "Nothing was recorded" }
             Recorder.moveToFolder(context, file) -> "Saved ${file.name}"
             else -> "Kept inside the app. Choose a folder and it will be moved there."
-        }
+        }.let { if (Recorder.notice.isEmpty()) it else "${Recorder.notice} $it" }
         Recorder.error = failure
         Recorder.notice = message
         Recorder.main.post { Toast.makeText(context, if (failure.isEmpty()) message else failure, Toast.LENGTH_SHORT).show() }
@@ -722,11 +770,11 @@ class RecEngine(
             val index = c.dequeueOutputBuffer(info, if (end) 10_000L else 0L)
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 track = muxer!!.addTrack(c.outputFormat)
-                muxer!!.start()
+                startMuxer()
             } else if (index >= 0) {
                 val buf = c.getOutputBuffer(index)!!
                 val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-                if (!config && info.size > 0 && track >= 0) muxer!!.writeSampleData(track, buf, info)
+                if (!config && info.size > 0) write(false, buf, info)
                 c.releaseOutputBuffer(index, false)
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
             } else if (!end || ++idle > 100) {
@@ -742,7 +790,121 @@ class RecEngine(
             c.queueInputBuffer(index, 0, 0, Recorder.samples * 1_000_000L / RATE, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
         }
         drain(true)
-        if (track >= 0) muxer!!.stop()
+        finishVideo()
+        check(muxing) { "No video frames were captured" }
+        muxer!!.stop()
+    }
+
+    private fun screenSize(): Pair<Int, Int> {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val display = (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
+            .getDisplay(Display.DEFAULT_DISPLAY)
+        val size = Point()
+        @Suppress("DEPRECATION")
+        if (display != null) display.getRealSize(size) else wm.defaultDisplay.getRealSize(size)
+        return size.x to size.y
+    }
+
+    private fun openVideo() {
+        val preset = VIDEO[Recorder.video(context)] ?: VIDEO.getValue("low")
+        val (sw, sh) = screenSize()
+        val scale = minOf(1f, preset.side.toFloat() / minOf(sw, sh))
+        // Multiples of 16 are accepted by every hardware encoder.
+        val w = ((sw * scale).toInt() / 16) * 16
+        val h = ((sh * scale).toInt() / 16) * 16
+        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, preset.bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, preset.fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / preset.fps)
+            if (Build.VERSION.SDK_INT >= 29) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, preset.fps.toFloat())
+        }
+        val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        videoCodec = c
+        c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        surface = c.createInputSurface()
+        c.start()
+        display = projection!!.createVirtualDisplay(
+            "pyapps-rec", w, h, context.resources.displayMetrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, Recorder.main
+        )
+    }
+
+    /** Suspends the video encoder while paused and keeps both tracks on the same clock. */
+    private fun followPause(paused: Boolean) {
+        if (paused == (pausedAtUs != 0L)) return
+        val params = Bundle()
+        if (paused) {
+            pausedAtUs = nowUs()
+            params.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, 1)
+        } else {
+            pausedUs += nowUs() - pausedAtUs
+            pausedAtUs = 0L
+            params.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, 0)
+            params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+        }
+        videoCodec?.setParameters(params)
+    }
+
+    private fun startMuxer() {
+        if (muxing || track < 0 || (videoCodec != null && videoTrack < 0)) return
+        muxer!!.start()
+        muxing = true
+        early.forEach { muxer!!.writeSampleData(if (it.video) videoTrack else track, it.data, it.info) }
+        early.clear()
+    }
+
+    private fun write(video: Boolean, buf: java.nio.ByteBuffer, meta: MediaCodec.BufferInfo) {
+        buf.position(meta.offset)
+        buf.limit(meta.offset + meta.size)
+        if (muxing) {
+            muxer!!.writeSampleData(if (video) videoTrack else track, buf, meta)
+            return
+        }
+        check(early.size < 600) { "The video encoder produced no output" }
+        val copy = java.nio.ByteBuffer.allocateDirect(meta.size)
+        copy.put(buf)
+        copy.flip()
+        early.add(Sample(video, copy, MediaCodec.BufferInfo().apply {
+            set(0, meta.size, meta.presentationTimeUs, meta.flags)
+        }))
+    }
+
+    private fun drainVideo(end: Boolean) {
+        val c = videoCodec ?: return
+        var idle = 0
+        while (true) {
+            val index = c.dequeueOutputBuffer(videoInfo, if (end) 10_000L else 0L)
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                videoTrack = muxer!!.addTrack(c.outputFormat)
+                startMuxer()
+            } else if (index >= 0) {
+                val buf = c.getOutputBuffer(index)!!
+                val config = videoInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                if (!config && videoInfo.size > 0) {
+                    // Frame times are wall clock; rebase to the audio timeline, strictly increasing.
+                    var t = videoInfo.presentationTimeUs - startUs - pausedUs
+                    if (t <= lastVideoUs) t = lastVideoUs + 1
+                    lastVideoUs = t
+                    videoInfo.presentationTimeUs = t
+                    write(true, buf, videoInfo)
+                }
+                c.releaseOutputBuffer(index, false)
+                if (videoInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+            } else if (!end || ++idle > 100) {
+                return
+            }
+        }
+    }
+
+    private fun finishVideo() {
+        val c = videoCodec ?: return
+        display?.release()
+        display = null
+        followPause(false)
+        c.signalEndOfInputStream()
+        drainVideo(true)
     }
 
     private fun releaseRecord(r: AudioRecord?) {
@@ -755,6 +917,13 @@ class RecEngine(
         releaseRecord(inner)
         mic = null
         inner = null
+        try { display?.release() } catch (_: Exception) {}
+        display = null
+        try { videoCodec?.stop() } catch (_: Exception) {}
+        try { videoCodec?.release() } catch (_: Exception) {}
+        videoCodec = null
+        try { surface?.release() } catch (_: Exception) {}
+        surface = null
         try { codec?.stop() } catch (_: Exception) {}
         try { codec?.release() } catch (_: Exception) {}
         codec = null
