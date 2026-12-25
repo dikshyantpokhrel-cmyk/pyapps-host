@@ -174,7 +174,8 @@ object Recorder {
                 .put("micVol", p.getInt("micVol", 100))
                 .put("appVol", p.getInt("appVol", 100))
                 .put("kbps", p.getInt("kbps", 128))
-                .put("haptic", p.getBoolean("haptic", true)))
+                .put("haptic", p.getBoolean("haptic", true))
+                .put("leveler", p.getBoolean("leveler", true)))
             .toString()
     }
 
@@ -188,6 +189,7 @@ object Recorder {
         if (j.has("appVol")) e.putInt("appVol", j.getInt("appVol").coerceIn(50, 300))
         if (j.has("kbps")) e.putInt("kbps", j.getInt("kbps").coerceIn(32, 192))
         if (j.has("haptic")) e.putBoolean("haptic", j.getBoolean("haptic"))
+        if (j.has("leveler")) e.putBoolean("leveler", j.getBoolean("leveler"))
         e.apply()
         if (j.has("limit") && phase != "idle") limitSec = j.getInt("limit").coerceIn(0, 6 * 3600)
         if (j.has("bubble")) main.post { Bubble.resize() }
@@ -659,6 +661,8 @@ class RecEngine(
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         var wasSilenced = false
         var lastWarnMs = 0L
+        var env = 0f
+        var currentGain = 1f
         try {
             while (!stopping) {
                 if (dropInternal && videoCodec != null) {
@@ -705,15 +709,60 @@ class RecEngine(
 
                 val micGain = p.getInt("micVol", 100) / 100f
                 val appGain = p.getInt("appVol", 100) / 100f
+                val levelerOn = p.getBoolean("leveler", true)
                 var micPeak = 0
                 var appPeak = 0
+                var rmsSumSq = 0.0
                 for (i in 0 until got) {
                     val a = if (m != null) micBuf[i].toInt() else 0
                     val b = if (i < appCount) appBuf[i].toInt() else 0
                     micPeak = maxOf(micPeak, abs(a))
                     appPeak = maxOf(appPeak, abs(b))
-                    mix[i] = (a * micGain + b * appGain).toInt().coerceIn(-32768, 32767).toShort()
+                    if (m != null) {
+                        val nm = a.toDouble() * micGain.toDouble() / 32768.0
+                        rmsSumSq += nm * nm
+                    }
                 }
+                var targetGain = 1f
+                if (levelerOn && m != null) {
+                    val rms = if (got > 0) Math.sqrt(rmsSumSq / got.toDouble()).toFloat() else 0f
+                    if (!java.lang.Float.isNaN(env) && !java.lang.Float.isInfinite(env)) {
+                        // 20 ms attack, 375 ms release envelope follower.
+                        val dtSec = got.toDouble() / RATE.toDouble()
+                        val attackCoeff = (1.0 - Math.exp(-dtSec / 0.020)).toFloat().coerceIn(0f, 1f)
+                        val releaseCoeff = (1.0 - Math.exp(-dtSec / 0.375)).toFloat().coerceIn(0f, 1f)
+                        env += (if (rms > env) attackCoeff else releaseCoeff) * (rms - env)
+                    } else {
+                        env = 0f
+                    }
+                    if (java.lang.Float.isNaN(env) || java.lang.Float.isInfinite(env) || env < 0f) env = 0f
+                    if (env > 0.006f) {
+                        val desired = (0.20f / env).coerceIn(0.25f, 5.0f)
+                        val gate = if (env >= 0.025f) 1f else ((env - 0.006f) / (0.025f - 0.006f)).coerceIn(0f, 1f)
+                        targetGain = (1f + (desired - 1f) * gate).coerceIn(0.25f, 5.0f)
+                    }
+                    if (java.lang.Float.isNaN(targetGain) || java.lang.Float.isInfinite(targetGain)) targetGain = 1f
+                } else {
+                    env = 0f
+                }
+                if (java.lang.Float.isNaN(currentGain) || java.lang.Float.isInfinite(currentGain)) currentGain = 1f
+                val startGain = currentGain
+                for (i in 0 until got) {
+                    val a = if (m != null) micBuf[i].toInt() else 0
+                    val b = if (i < appCount) appBuf[i].toInt() else 0
+                    val frac = if (got > 1) (i + 1).toFloat() / got.toFloat() else 1f
+                    val sampleGain = startGain + (targetGain - startGain) * frac
+                    var mixed = a.toFloat() * micGain * sampleGain + b.toFloat() * appGain
+                    if (java.lang.Float.isNaN(mixed) || java.lang.Float.isInfinite(mixed)) mixed = 0f
+                    val x = mixed / 32767f
+                    val ax = abs(x)
+                    val y = when {
+                        ax <= 0.85f -> x
+                        else -> (if (x < 0f) -1f else 1f) * (0.85f + 0.15f * Math.tanh(((ax - 0.85f) / 0.15f).toDouble()).toFloat())
+                    }
+                    mix[i] = (y * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+                }
+                currentGain = targetGain
                 Recorder.micLevel = level(micPeak)
                 Recorder.appLevel = level(appPeak)
                 if (appPeak > 200) Recorder.appHeard = true
