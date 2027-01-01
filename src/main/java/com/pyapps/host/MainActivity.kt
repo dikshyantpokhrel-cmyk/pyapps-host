@@ -9,12 +9,14 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Service
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -26,6 +28,10 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.location.Location
@@ -35,6 +41,7 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
@@ -78,6 +85,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -149,6 +157,58 @@ class NativeCore(
     private var ttsReady = false
     private var pendingTtsText: String? = null
 
+    private val sensorManager: SensorManager? =
+        context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+
+    private val canonicalSensorTypes: Map<String, Int> = linkedMapOf(
+        "accelerometer" to Sensor.TYPE_ACCELEROMETER,
+        "gyroscope" to Sensor.TYPE_GYROSCOPE,
+        "linear_acceleration" to Sensor.TYPE_LINEAR_ACCELERATION,
+        "gravity" to Sensor.TYPE_GRAVITY,
+        "rotation_vector" to Sensor.TYPE_ROTATION_VECTOR,
+        "game_rotation_vector" to Sensor.TYPE_GAME_ROTATION_VECTOR,
+        "magnetometer" to Sensor.TYPE_MAGNETIC_FIELD,
+        "light" to Sensor.TYPE_LIGHT,
+        "proximity" to Sensor.TYPE_PROXIMITY,
+        "step_detector" to Sensor.TYPE_STEP_DETECTOR,
+        "step_counter" to Sensor.TYPE_STEP_COUNTER
+    )
+
+    private val sensorTypeToCanonical: Map<Int, String> =
+        canonicalSensorTypes.entries.associate { it.value to it.key }
+
+    private class SensorReading {
+        var values: FloatArray = floatArrayOf()
+        var accuracy: Int = 0
+        var ts: Long = 0L
+        var count: Long = 0L
+    }
+
+    private val activeSensors = ConcurrentHashMap<String, Sensor>()
+    private val sensorReadings = ConcurrentHashMap<String, SensorReading>()
+
+    private val sensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            val canonical = sensorTypeToCanonical[event.sensor.type] ?: return
+            if (!activeSensors.containsKey(canonical)) return
+            val reading = sensorReadings.getOrPut(canonical) { SensorReading() }
+            synchronized(reading) {
+                reading.values = event.values.copyOf()
+                reading.ts = System.currentTimeMillis()
+                reading.count += 1L
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {
+            val canonical = sensorTypeToCanonical[sensor.type] ?: return
+            if (!activeSensors.containsKey(canonical)) return
+            val reading = sensorReadings.getOrPut(canonical) { SensorReading() }
+            synchronized(reading) {
+                reading.accuracy = accuracy
+            }
+        }
+    }
+
     private var activeCode: String = ""
 
     private val appsDir: File by lazy {
@@ -181,6 +241,7 @@ class NativeCore(
     }
 
     fun release() {
+        stopAllSensors()
         try { mediaRecorder?.release() } catch (_: Exception) {}
         mediaRecorder = null
         try { tts?.shutdown() } catch (_: Exception) {}
@@ -386,6 +447,9 @@ class NativeCore(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 perms.add(Manifest.permission.POST_NOTIFICATIONS)
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                perms.add(Manifest.permission.ACTIVITY_RECOGNITION)
+            }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
@@ -403,12 +467,20 @@ class NativeCore(
         val acc = PyAccessibilityService.instance != null
         val loc = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
             context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val actRec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            context.checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
+        } else true
         return JSONObject().apply {
             put("camera", cam)
             put("mic", mic)
             put("notifications", notif)
             put("accessibility", acc)
             put("location", loc)
+            put("activityRecognition", actRec)
+            put("batteryUnrestricted", isBatteryOptimizationIgnored())
+            put("fullScreenIntent", isFullScreenIntentAllowed())
+            put("keepAliveRunning", KeepAliveService.running)
+            put("accessibilityError", PyAccessibilityService.lastError.isNotBlank())
         }.toString()
     }
 
@@ -948,6 +1020,415 @@ class NativeCore(
             }
         }
     }
+
+    @JavascriptInterface
+    fun listSensors(): String {
+        return try {
+            val sm = sensorManager ?: return "[]"
+            val arr = JSONArray()
+            for ((name, type) in canonicalSensorTypes) {
+                val sensor = sm.getDefaultSensor(type) ?: continue
+                arr.put(JSONObject().apply {
+                    put("name", name)
+                    put("androidName", sensor.name)
+                    put("vendor", sensor.vendor ?: "")
+                    put("type", sensor.type)
+                    put("maxRange", sensor.maximumRange.toDouble())
+                    put("active", activeSensors.containsKey(name))
+                })
+            }
+            arr.toString()
+        } catch (_: Throwable) {
+            "[]"
+        }
+    }
+
+    @JavascriptInterface
+    fun startSensor(typeName: String, rateMs: Int): Boolean {
+        return try {
+            val canonical = typeName.trim().lowercase()
+            val type = canonicalSensorTypes[canonical] ?: return false
+            if ((canonical == "step_detector" || canonical == "step_counter") &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                context.checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return false
+            }
+            val sm = sensorManager ?: return false
+            val sensor = sm.getDefaultSensor(type) ?: return false
+            if (activeSensors.containsKey(canonical)) {
+                try { sm.unregisterListener(sensorListener, sensor) } catch (_: Throwable) {}
+            }
+            val samplingPeriodUs = rateMs.coerceIn(5, 1000) * 1000
+            val ok = sm.registerListener(sensorListener, sensor, samplingPeriodUs)
+            if (!ok) return false
+            activeSensors[canonical] = sensor
+            sensorReadings.getOrPut(canonical) { SensorReading() }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun stopSensor(typeName: String): Boolean {
+        return try {
+            val canonical = typeName.trim().lowercase()
+            if (!canonicalSensorTypes.containsKey(canonical)) return false
+            val sensor = activeSensors.remove(canonical) ?: return false
+            try { sensorManager?.unregisterListener(sensorListener, sensor) } catch (_: Throwable) {}
+            sensorReadings.remove(canonical)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun stopAllSensors() {
+        try { sensorManager?.unregisterListener(sensorListener) } catch (_: Throwable) {}
+        activeSensors.clear()
+        sensorReadings.clear()
+    }
+
+    @JavascriptInterface
+    fun readSensors(): String {
+        return try {
+            val obj = JSONObject()
+            for ((name, reading) in sensorReadings) {
+                if (!activeSensors.containsKey(name)) continue
+                val snapshotValues: FloatArray
+                val accuracyVal: Int
+                val tsVal: Long
+                val countVal: Long
+                synchronized(reading) {
+                    snapshotValues = reading.values.copyOf()
+                    accuracyVal = reading.accuracy
+                    tsVal = reading.ts
+                    countVal = reading.count
+                }
+                val arr = JSONArray()
+                for (v in snapshotValues) arr.put(v.toDouble())
+                obj.put(name, JSONObject().apply {
+                    put("values", arr)
+                    put("accuracy", accuracyVal)
+                    put("ts", tsVal)
+                    put("count", countVal)
+                })
+            }
+            obj.toString()
+        } catch (_: Throwable) {
+            "{}"
+        }
+    }
+
+    @JavascriptInterface
+    fun setLockscreenAlert(enabled: Boolean) {
+        MainActivity.lockscreenAlertActive = enabled
+        mainHandler.post {
+            val act = activity ?: (MainActivity.hostWebView?.context as? Activity) ?: return@post
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    act.setShowWhenLocked(enabled)
+                    act.setTurnScreenOn(enabled)
+                } else {
+                    if (enabled) {
+                        act.window.addFlags(
+                            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                        )
+                    } else {
+                        act.window.clearFlags(
+                            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                        )
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    @JavascriptInterface
+    fun launchLockscreenAlert(title: String, body: String): Boolean {
+        return try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val chId = "pyapps_lockscreen_alerts"
+            if (nm.getNotificationChannel(chId) == null) {
+                val channel = NotificationChannel(
+                    chId,
+                    "PyApps Lockscreen Alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+                )
+                channel.enableVibration(true)
+                nm.createNotificationChannel(channel)
+            }
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+                putExtra("lockscreen_alert", true)
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                7702,
+                openIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val iconRes = if (context.applicationInfo.icon != 0) context.applicationInfo.icon else android.R.drawable.ic_dialog_info
+            val notif = Notification.Builder(context, chId)
+                .setSmallIcon(iconRes)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setCategory(Notification.CATEGORY_ALARM)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setContentIntent(pi)
+                .setFullScreenIntent(pi, true)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(7702, notif)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun cancelLockscreenAlert() {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(7702)
+        } catch (_: Throwable) {}
+    }
+
+    @JavascriptInterface
+    fun isFullScreenIntentAllowed(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.canUseFullScreenIntent()
+            } else {
+                true
+            }
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    @JavascriptInterface
+    fun openFullScreenIntentSettings() {
+        mainHandler.post {
+            try {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                } else {
+                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                }
+            } catch (_: Throwable) {
+                try {
+                    val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(fallback)
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun isBatteryOptimizationIgnored(): Boolean {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(context.packageName)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun requestBatteryOptimizationExemption() {
+        mainHandler.post {
+            try {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            } catch (_: Throwable) {
+                try {
+                    val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(fallback)
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun startKeepAlive(title: String, body: String): Boolean {
+        return try {
+            val intent = Intent(context, KeepAliveService::class.java).apply {
+                putExtra("title", title)
+                putExtra("body", body)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun updateKeepAlive(title: String, body: String): Boolean {
+        if (!KeepAliveService.running) return false
+        return try {
+            val intent = Intent(context, KeepAliveService::class.java).apply {
+                putExtra("title", title)
+                putExtra("body", body)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun stopKeepAlive() {
+        if (!KeepAliveService.running) return
+        try {
+            val intent = Intent(context, KeepAliveService::class.java).apply {
+                action = "STOP"
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Throwable) {
+                try {
+                    context.startForegroundService(intent)
+                } catch (_: Throwable) {
+                    try { context.stopService(intent) } catch (_: Throwable) {}
+                    KeepAliveService.running = false
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    @JavascriptInterface
+    fun isKeepAliveRunning(): Boolean {
+        return KeepAliveService.running
+    }
+}
+
+class KeepAliveService : Service() {
+
+    companion object {
+        @Volatile
+        var running: Boolean = false
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? {
+        return null
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "STOP") {
+            releaseWakeLock()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            running = false
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val title = intent?.getStringExtra("title")?.ifBlank { null } ?: "PyApps running"
+        val body = intent?.getStringExtra("body")?.ifBlank { null } ?: "Study guard companion active"
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val chId = "pyapps_keepalive"
+        if (nm.getNotificationChannel(chId) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(chId, "PyApps Keep Alive", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            7701,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val iconRes = if (applicationInfo.icon != 0) applicationInfo.icon else android.R.drawable.ic_dialog_info
+        val notif = Notification.Builder(this, chId)
+            .setSmallIcon(iconRes)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(7701, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(7701, notif)
+        }
+        acquireWakeLock()
+        running = true
+        return START_STICKY
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val existing = wakeLock
+            if (existing != null && existing.isHeld) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PyAppsHost:KeepAlive")
+            lock.setReferenceCounted(false)
+            lock.acquire(12 * 60 * 60 * 1000L)
+            wakeLock = lock
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            val lock = wakeLock
+            if (lock != null && lock.isHeld) lock.release()
+        } catch (_: Throwable) {}
+        wakeLock = null
+    }
+
+    override fun onDestroy() {
+        releaseWakeLock()
+        running = false
+        super.onDestroy()
+    }
 }
 
 class ChatHeadView(ctx: Context) : View(ctx) {
@@ -1298,6 +1779,9 @@ class PyAccessibilityService : AccessibilityService() {
         @Volatile
         var lastSharedDest: String = ""
 
+        @Volatile
+        var lastError: String = ""
+
         private val FLOAT_HTML = """
 <!DOCTYPE html>
 <html>
@@ -1457,10 +1941,15 @@ class PyAccessibilityService : AccessibilityService() {
     }
 
     override fun onServiceConnected() {
-        super.onServiceConnected()
-        instance = this
-        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        nativeCore = NativeCore(this, null)
+        try {
+            super.onServiceConnected()
+            instance = this
+            wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            nativeCore = NativeCore(this, null)
+            lastError = ""
+        } catch (t: Throwable) {
+            lastError = t.message ?: t.javaClass.simpleName
+        }
     }
 
     fun isFloatingActive(): Boolean = floatWebView != null && floatContainer != null
@@ -1482,7 +1971,7 @@ class PyAccessibilityService : AccessibilityService() {
                 f.isAccessible = true
                 val v = f.get(pi)
                 if (v is Intent) return v
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
         return null
@@ -1511,17 +2000,24 @@ class PyAccessibilityService : AccessibilityService() {
         try {
             val notif: Notification = (ev.parcelableData as? Notification) ?: return
 
+            val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) notif.channelId ?: "" else ""
+            val title = notif.extras?.getString(Notification.EXTRA_TITLE) ?: ""
+            val textExtra = notif.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+            val bigText = notif.extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() ?: ""
+            val text = title + " " + textExtra + " " + bigText
+            val isMaps = pkg.contains("maps", true) || channelId.contains("nav", true) || text.contains("navigation", true) || text.contains("google maps", true) || text.contains("re-center", true) || text.contains("exit navigation", true)
+            if (!isMaps) return
+
             val o = JSONObject()
             o.put("pkg", pkg)
-            val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) notif.channelId ?: "" else ""
             o.put("channel", channelId)
-            o.put("title", notif.extras?.getString(Notification.EXTRA_TITLE) ?: "")
-            o.put("text", notif.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: "")
-            o.put("big", notif.extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() ?: "")
+            o.put("title", title)
+            o.put("text", textExtra)
+            o.put("big", bigText)
             o.put("extras", bundleToJson(notif.extras))
 
             val intents = JSONArray()
-            val mainIntent = intentFrom(notif.contentIntent)
+            val mainIntent = try { intentFrom(notif.contentIntent) } catch (_: Throwable) { null }
             if (mainIntent != null) {
                 val io = JSONObject()
                 io.put("uri", mainIntent.dataString ?: "")
@@ -1531,7 +2027,7 @@ class PyAccessibilityService : AccessibilityService() {
             }
             try {
                 notif.actions?.forEach { a ->
-                    val ia = intentFrom(a.actionIntent)
+                    val ia = try { intentFrom(a.actionIntent) } catch (_: Throwable) { null }
                     if (ia != null) {
                         val io = JSONObject()
                         io.put("uri", ia.dataString ?: "")
@@ -1540,7 +2036,7 @@ class PyAccessibilityService : AccessibilityService() {
                         intents.put(io)
                     }
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
             o.put("intents", intents)
             o.put("ts", System.currentTimeMillis())
@@ -1549,19 +2045,8 @@ class PyAccessibilityService : AccessibilityService() {
             val previous = lastNotifLog
             lastNotifLog = (snapshot + "\n" + previous).take(6000)
 
-            val text = (o.getString("title") + " " + o.getString("text") + " " + o.getString("big"))
-            val isMaps = pkg.contains("maps") ||
-                o.getString("pkg").contains("maps") ||
-                channelId.contains("nav", ignoreCase = true) ||
-                text.contains("navigation", ignoreCase = true) ||
-                text.contains("google maps", ignoreCase = true) ||
-                text.contains("re-center", ignoreCase = true) ||
-                text.contains("exit navigation", ignoreCase = true) ||
-                snapshot.contains("maps.app.goo.gl", ignoreCase = true) ||
-                snapshot.contains("google.navigation", ignoreCase = true) ||
-                snapshot.contains("maps.google.com", ignoreCase = true)
-            if (isMaps) lastMapsDest = snapshot
-        } catch (_: Exception) {
+            lastMapsDest = snapshot
+        } catch (_: Throwable) {
         }
     }
 
@@ -2514,11 +2999,15 @@ class PyAccessibilityService : AccessibilityService() {
     }
 
     fun setFloatingKeepScreenOn(enabled: Boolean) {
-        val params = floatParams ?: return
-        val container = floatContainer ?: return
-        if (enabled) params.flags = params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-        else params.flags = params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
-        try { wm?.updateViewLayout(container, params) } catch (_: Exception) {}
+        mainHandler.post {
+            try {
+                val params = floatParams ?: return@post
+                val container = floatContainer ?: return@post
+                if (enabled) params.flags = params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                else params.flags = params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+                try { wm?.updateViewLayout(container, params) } catch (_: Throwable) {}
+            } catch (_: Throwable) {}
+        }
     }
 
     fun tap(x: Float, y: Float): Boolean {
@@ -2720,6 +3209,9 @@ class MainActivity : Activity() {
         window.navigationBarColor = Color.parseColor("#09090b")
 
         nativeCore = NativeCore(this, this)
+        if (intent?.getBooleanExtra("lockscreen_alert", false) == true) {
+            nativeCore.setLockscreenAlert(true)
+        }
         pendingSharedDest = intent?.getStringExtra("shared_dest")
 
         webView = WebView(this)
@@ -2819,6 +3311,9 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent?.getBooleanExtra("lockscreen_alert", false) == true) {
+            nativeCore.setLockscreenAlert(true)
+        }
         val payload = intent?.getStringExtra("shared_dest") ?: return
         if (pageReady) {
             dispatchSharedDestToWebView(payload)
@@ -2990,7 +3485,7 @@ class MainActivity : Activity() {
         if (pm != null && !pm.isInteractive) return
         val svc = PyAccessibilityService.instance ?: return
         if (svc.isFloatingActive() || Bubble.isShowing()) return
-        svc.showChatHead()
+        if (!lockscreenAlertActive) svc.showChatHead()
     }
 
     override fun onDestroy() {
@@ -3002,6 +3497,9 @@ class MainActivity : Activity() {
     companion object {
         @Volatile
         var hostWebView: WebView? = null
+
+        @Volatile
+        var lockscreenAlertActive: Boolean = false
 
         private val HOST_HTML = """
 <!DOCTYPE html>
@@ -3235,6 +3733,8 @@ class MainActivity : Activity() {
     <div class="_host_perms">
       <button id="_host_perm_hw" class="_host_perm_btn" onclick="AndroidNative.requestPermissions(); setTimeout(refreshPerms, 1200);">Permissions</button>
       <button id="_host_perm_acc" class="_host_perm_btn" onclick="AndroidNative.openAccessibilitySettings();">Enable Automation</button>
+      <button id="_host_perm_bat" class="_host_perm_btn" onclick="AndroidNative.requestBatteryOptimizationExemption(); setTimeout(refreshPerms, 1500);">Allow Battery</button>
+      <button id="_host_perm_fsi" class="_host_perm_btn" onclick="AndroidNative.openFullScreenIntentSettings(); setTimeout(refreshPerms, 1500);">Allow Lockscreen</button>
     </div>
 
     <div class="_host_actions">
@@ -3447,6 +3947,8 @@ class MainActivity : Activity() {
         const p = JSON.parse(AndroidNative.hasPermissions());
         const hwBtn = document.getElementById("_host_perm_hw");
         const accBtn = document.getElementById("_host_perm_acc");
+        const batBtn = document.getElementById("_host_perm_bat");
+        const fsiBtn = document.getElementById("_host_perm_fsi");
         if (p.camera && p.mic && p.notifications) {
           hwBtn.classList.add("on");
           hwBtn.innerText = "Permissions: ON";
@@ -3457,9 +3959,30 @@ class MainActivity : Activity() {
         if (p.accessibility) {
           accBtn.classList.add("on");
           accBtn.innerText = "Automation: ON";
+        } else if (!p.accessibility && p.accessibilityError) {
+          accBtn.classList.remove("on");
+          accBtn.innerText = "Automation: Error (re-toggle)";
         } else {
           accBtn.classList.remove("on");
           accBtn.innerText = "Enable Automation";
+        }
+        if (batBtn) {
+          if (p.batteryUnrestricted) {
+            batBtn.classList.add("on");
+            batBtn.innerText = "Battery: Unrestricted";
+          } else {
+            batBtn.classList.remove("on");
+            batBtn.innerText = "Allow Battery";
+          }
+        }
+        if (fsiBtn) {
+          if (p.fullScreenIntent) {
+            fsiBtn.classList.add("on");
+            fsiBtn.innerText = "Lockscreen: ON";
+          } else {
+            fsiBtn.classList.remove("on");
+            fsiBtn.innerText = "Allow Lockscreen";
+          }
         }
       } catch (_) {}
     }
