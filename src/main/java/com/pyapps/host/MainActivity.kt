@@ -146,6 +146,68 @@ object PyodideAssets {
     }
 }
 
+@Suppress("DEPRECATION")
+fun wakeScreenPulse(context: Context, durationMs: Long = 5000L) {
+    try {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        val lock = pm.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                PowerManager.ON_AFTER_RELEASE,
+            "PyAppsHost:WakePulse"
+        )
+        lock.setReferenceCounted(false)
+        lock.acquire(durationMs.coerceIn(1000L, 15000L))
+    } catch (_: Throwable) {}
+}
+
+fun triggerLockscreenBreakAlert(context: Context, title: String, body: String): Boolean {
+    return try {
+        wakeScreenPulse(context, 5000L)
+        MainActivity.lockscreenAlertActive = true
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val chId = "pyapps_lockscreen_alerts"
+        if (nm.getNotificationChannel(chId) == null) {
+            val channel = NotificationChannel(
+                chId,
+                "PyApps Lockscreen Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            channel.enableVibration(true)
+            nm.createNotificationChannel(channel)
+        }
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+            putExtra("lockscreen_alert", true)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            7702,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val iconRes = if (context.applicationInfo.icon != 0) context.applicationInfo.icon else android.R.drawable.ic_dialog_info
+        val notif = Notification.Builder(context, chId)
+            .setSmallIcon(iconRes)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setCategory(Notification.CATEGORY_ALARM)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(pi)
+            .setFullScreenIntent(pi, true)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(7702, notif)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+}
+
 class NativeCore(
     private val context: Context,
     private val activity: Activity?
@@ -1149,49 +1211,18 @@ class NativeCore(
     }
 
     @JavascriptInterface
-    fun launchLockscreenAlert(title: String, body: String): Boolean {
+    fun wakeScreen(): Boolean {
         return try {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val chId = "pyapps_lockscreen_alerts"
-            if (nm.getNotificationChannel(chId) == null) {
-                val channel = NotificationChannel(
-                    chId,
-                    "PyApps Lockscreen Alerts",
-                    NotificationManager.IMPORTANCE_HIGH
-                )
-                channel.enableVibration(true)
-                nm.createNotificationChannel(channel)
-            }
-            val openIntent = Intent(context, MainActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP
-                )
-                putExtra("lockscreen_alert", true)
-            }
-            val pi = PendingIntent.getActivity(
-                context,
-                7702,
-                openIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-            val iconRes = if (context.applicationInfo.icon != 0) context.applicationInfo.icon else android.R.drawable.ic_dialog_info
-            val notif = Notification.Builder(context, chId)
-                .setSmallIcon(iconRes)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setCategory(Notification.CATEGORY_ALARM)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setContentIntent(pi)
-                .setFullScreenIntent(pi, true)
-                .setAutoCancel(true)
-                .build()
-            nm.notify(7702, notif)
+            wakeScreenPulse(context, 5000L)
             true
         } catch (_: Throwable) {
             false
         }
+    }
+
+    @JavascriptInterface
+    fun launchLockscreenAlert(title: String, body: String): Boolean {
+        return triggerLockscreenBreakAlert(context, title, body)
     }
 
     @JavascriptInterface
@@ -1336,6 +1367,54 @@ class NativeCore(
     fun isKeepAliveRunning(): Boolean {
         return KeepAliveService.running
     }
+
+    @JavascriptInterface
+    fun setWatchUrl(url: String): Boolean {
+        return try {
+            var clean = url.trim()
+            while (clean.endsWith("/")) clean = clean.dropLast(1)
+            if (clean.endsWith("/status", ignoreCase = true)) {
+                clean = clean.substring(0, clean.length - "/status".length)
+            }
+            val prefs = context.getSharedPreferences("pyapps_prefs", Context.MODE_PRIVATE)
+            prefs.edit().putString("blitz_watch_url", clean).apply()
+            if (!prefs.contains("blitz_watch_voice")) {
+                prefs.edit().putBoolean("blitz_watch_voice", true).apply()
+            }
+            if (!KeepAliveService.running) {
+                val intent = Intent(context, KeepAliveService::class.java).apply {
+                    putExtra("title", "Blitz Guard")
+                    putExtra("body", "Watching for squat breaks")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun clearWatchUrl() {
+        try {
+            context.getSharedPreferences("pyapps_prefs", Context.MODE_PRIVATE)
+                .edit().remove("blitz_watch_url").apply()
+        } catch (_: Throwable) {}
+    }
+
+    @JavascriptInterface
+    fun getWatchUrl(): String {
+        return try {
+            context.getSharedPreferences("pyapps_prefs", Context.MODE_PRIVATE)
+                .getString("blitz_watch_url", "") ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
 }
 
 class KeepAliveService : Service() {
@@ -1347,12 +1426,27 @@ class KeepAliveService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
 
+    @Volatile
+    private var pollRunning: Boolean = false
+    private var pollThread: Thread? = null
+
+    @Volatile
+    private var waitingAlertSent: Boolean = false
+    @Volatile
+    private var waitingEpisodeActive: Boolean = false
+    @Volatile
+    private var lastWakeAlertTs: Long = 0L
+    @Volatile
+    private var lastSquatPhase: String = ""
+    private var pollErrorBackoffMs: Long = 5000L
+
     override fun onBind(intent: Intent?): IBinder? {
         return null
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "STOP") {
+            stopPoller()
             releaseWakeLock()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -1366,13 +1460,33 @@ class KeepAliveService : Service() {
         }
         val title = intent?.getStringExtra("title")?.ifBlank { null } ?: "PyApps running"
         val body = intent?.getStringExtra("body")?.ifBlank { null } ?: "Study guard companion active"
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val chId = "pyapps_keepalive"
-        if (nm.getNotificationChannel(chId) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(chId, "PyApps Keep Alive", NotificationManager.IMPORTANCE_LOW)
-            )
+        ensureKeepAliveChannel()
+        val notif = buildKeepAliveNotification(title, body)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(7701, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(7701, notif)
         }
+        acquireWakeLock()
+        running = true
+        startPoller()
+        return START_STICKY
+    }
+
+    private fun ensureKeepAliveChannel() {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val chId = "pyapps_keepalive"
+            if (nm.getNotificationChannel(chId) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(chId, "PyApps Keep Alive", NotificationManager.IMPORTANCE_LOW)
+                )
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun buildKeepAliveNotification(title: String, body: String): Notification {
+        val chId = "pyapps_keepalive"
         val openIntent = Intent(this, MainActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -1387,21 +1501,174 @@ class KeepAliveService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val iconRes = if (applicationInfo.icon != 0) applicationInfo.icon else android.R.drawable.ic_dialog_info
-        val notif = Notification.Builder(this, chId)
+        return Notification.Builder(this, chId)
             .setSmallIcon(iconRes)
             .setContentTitle(title)
             .setContentText(body)
             .setContentIntent(pi)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(7701, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(7701, notif)
+    }
+
+    private fun updateGuardNotification(title: String, body: String) {
+        try {
+            ensureKeepAliveChannel()
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(7701, buildKeepAliveNotification(title, body))
+        } catch (_: Throwable) {}
+    }
+
+    private fun startPoller() {
+        if (pollRunning) return
+        pollRunning = true
+        val thread = Thread({ pollLoop() }, "PyApps-BlitzPoll")
+        thread.isDaemon = true
+        pollThread = thread
+        thread.start()
+    }
+
+    private fun stopPoller() {
+        pollRunning = false
+        try { pollThread?.interrupt() } catch (_: Throwable) {}
+        pollThread = null
+    }
+
+    private fun pollSleep(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            // stopPoller() interrupted the loop; pollRunning is false and the while exits.
         }
-        acquireWakeLock()
-        running = true
-        return START_STICKY
+    }
+
+    private fun pollLoop() {
+        while (pollRunning) {
+            try {
+                val prefs = getSharedPreferences("pyapps_prefs", Context.MODE_PRIVATE)
+                val watchUrl = prefs.getString("blitz_watch_url", "")?.trim().orEmpty()
+                if (watchUrl.isEmpty()) {
+                    pollSleep(4000L)
+                    continue
+                }
+                val json = fetchWatchStatus(watchUrl)
+                if (json == null) {
+                    pollSleep(pollErrorBackoffMs)
+                    pollErrorBackoffMs = 12000L
+                    continue
+                }
+                pollErrorBackoffMs = 5000L
+                handleWatchStatus(json)
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val screenOff = pm?.isInteractive == false
+                pollSleep(if (screenOff) 2500L else 5000L)
+            } catch (_: Throwable) {
+                pollSleep(pollErrorBackoffMs)
+                pollErrorBackoffMs = 12000L
+            }
+        }
+    }
+
+    private fun fetchWatchStatus(watchUrl: String): JSONObject? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = watchUrl.trimEnd('/') + "/status"
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 3000
+                readTimeout = 3000
+                instanceFollowRedirects = true
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            if (code !in 200..299 || body.isBlank()) null else JSONObject(body)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun extractTargetReps(json: JSONObject): Int {
+        val candidates = listOf("target_reps", "targetReps", "reps_target", "targetSquats", "target_squats", "target", "reps")
+        for (key in candidates) {
+            if (json.has(key)) {
+                val v = json.opt(key)
+                val n = when (v) {
+                    is Number -> v.toInt()
+                    is String -> v.trim().toIntOrNull()
+                    else -> null
+                }
+                if (n != null && n > 0) return n
+            }
+        }
+        for (nestedKey in listOf("squat", "break_info", "break", "data")) {
+            val nested = json.optJSONObject(nestedKey) ?: continue
+            for (key in candidates) {
+                if (nested.has(key)) {
+                    val v = nested.opt(key)
+                    val n = when (v) {
+                        is Number -> v.toInt()
+                        is String -> v.trim().toIntOrNull()
+                        else -> null
+                    }
+                    if (n != null && n > 0) return n
+                }
+            }
+        }
+        return 10
+    }
+
+    private fun handleWatchStatus(json: JSONObject) {
+        try {
+            val phase = json.optString("squat_phase", "") ?: ""
+            val errandActive = json.optBoolean("errand_active", false)
+            val now = System.currentTimeMillis()
+
+            if (phase == "waiting") {
+                waitingEpisodeActive = true
+                if (!errandActive) {
+                    val firstEntry = !waitingAlertSent
+                    val repeatDue = now - lastWakeAlertTs >= 60_000L
+                    if (firstEntry || repeatDue) {
+                        val targetReps = extractTargetReps(json)
+                        triggerLockscreenBreakAlert(
+                            this,
+                            "Out of bed — $targetReps squats",
+                            "Tap Start Squats to unlock your Watch Pass."
+                        )
+                        vibrateBrief()
+                        lastWakeAlertTs = now
+                        waitingAlertSent = true
+                        updateGuardNotification(
+                            "Blitz Guard — Locked",
+                            "Get up for $targetReps squats"
+                        )
+                    }
+                }
+            }
+
+            if (phase != "waiting") {
+                val hadWaitingAlert = waitingAlertSent
+                waitingAlertSent = false
+                if (phase == "none" && (waitingEpisodeActive || hadWaitingAlert || lastSquatPhase == "waiting")) {
+                    try {
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.cancel(7702)
+                    } catch (_: Throwable) {}
+                }
+                if (phase == "none") waitingEpisodeActive = false
+            }
+
+            lastSquatPhase = phase
+        } catch (_: Throwable) {}
+    }
+
+    private fun vibrateBrief() {
+        try {
+            val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+            vib.vibrate(VibrationEffect.createOneShot(300L, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Throwable) {}
     }
 
     private fun acquireWakeLock() {
@@ -1425,6 +1692,7 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        stopPoller()
         releaseWakeLock()
         running = false
         super.onDestroy()
@@ -3211,6 +3479,7 @@ class MainActivity : Activity() {
         nativeCore = NativeCore(this, this)
         if (intent?.getBooleanExtra("lockscreen_alert", false) == true) {
             nativeCore.setLockscreenAlert(true)
+            wakeScreenPulse(this, 5000L)
         }
         pendingSharedDest = intent?.getStringExtra("shared_dest")
 
@@ -3313,6 +3582,7 @@ class MainActivity : Activity() {
         setIntent(intent)
         if (intent?.getBooleanExtra("lockscreen_alert", false) == true) {
             nativeCore.setLockscreenAlert(true)
+            wakeScreenPulse(this, 5000L)
         }
         val payload = intent?.getStringExtra("shared_dest") ?: return
         if (pageReady) {
